@@ -400,6 +400,11 @@ _MEMORY_FRACTION = 0.6
 # The budget source measured now, net of what this process already holds.
 _AVAILABLE = "available system memory"
 
+# Available memory on this machine while a distributed client is active but some
+# worker has no memory limit. Collections persisted on the workers are held
+# there (possibly on other machines), so this amount does not exclude them.
+_AVAILABLE_CLIENT = "available system memory on the client (workers have no limit)"
+
 
 def _memory_budget() -> tuple[int, str]:
     """Bytes of memory to plan for, ``_MEMORY_FRACTION`` of a measured amount,
@@ -407,9 +412,13 @@ def _memory_budget() -> tuple[int, str]:
     ``distributed`` client's workers; or, when dask is not computing on a
     client or a worker has no limit, the machine's available memory now (psutil,
     or ``sysconf`` on Linux), else its total memory, else 4 GB. Available memory
-    changes with what else is running, so the plan can differ between runs."""
+    changes with what else is running, so the plan can differ between runs. With
+    a client active, available memory is labelled ``_AVAILABLE_CLIENT``, since it
+    does not exclude what the workers hold."""
     client = _active_client()
+    available = _AVAILABLE
     if client is not None:
+        available = _AVAILABLE_CLIENT
         try:
             workers = client.scheduler_info(n_workers=-1)["workers"].values()
         except TypeError:  # older distributed without n_workers
@@ -422,12 +431,12 @@ def _memory_budget() -> tuple[int, str]:
 
         return (
             int(psutil.virtual_memory().available * _MEMORY_FRACTION),
-            _AVAILABLE,
+            available,
         )
     except ImportError:
         pass
     for name, source in (
-        ("SC_AVPHYS_PAGES", _AVAILABLE),  # Linux; not macOS
+        ("SC_AVPHYS_PAGES", available),  # Linux; not macOS
         ("SC_PHYS_PAGES", "total system memory"),
     ):
         try:

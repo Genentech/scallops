@@ -1075,9 +1075,10 @@ def auto_channels_per_pass(
     :param grid_shape: Shape of the subsampled grid.
     :param n_channels: Number of channels to measure.
     :param reserved: Bytes already held (the readback operators). A budget from
-        the machine's available memory already excludes them (they are in this
-        process), so it is not reduced again; one from workers' memory limits or
-        total memory is.
+        the machine's available memory with no distributed client already
+        excludes them (they are in this process), so it is not reduced again; any
+        other budget (workers' memory limits, the client machine's available
+        memory when workers have no limit, or total memory) is.
     :param upcoming: Bytes not yet allocated but held by the end (the result
         table and per-object state), which every budget is reduced by.
     :return: ``(channels, budget bytes, budget source)``, with ``channels`` at
