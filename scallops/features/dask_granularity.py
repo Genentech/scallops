@@ -46,7 +46,8 @@ in float32); only ``zero_signal_policy="nan"``; and no batch input. As in the Nu
 image whose subsampled grid has an axis below 2 samples gives NaN for every
 object.
 
-Labels can be any non-negative integers (gaps and large IDs are fine). The result
+Labels can be any positive integers (gaps and large IDs are fine); values <= 0
+are background. The result
 is a dask DataFrame indexed by the original labels (ascending, the order
 cp_measure's entry points give after relabelling to ``1..N``), with known
 divisions. Each partition is a contiguous range of labels, built where its
@@ -72,9 +73,11 @@ import skimage.morphology
 
 from scallops.utils import (
     _AVAILABLE,
+    _active_client,
+    _cpu_count,
+    _dask_total_threads,
     _memory_budget,
     _persist_all,
-    _persist_and_wait,
 )
 
 try:
@@ -419,8 +422,11 @@ def _rec_group(heights, widths, halos, *blocks):
 
 
 def reconstruction(
-    seeds: list[da.Array], masks: list[da.Array], max_rounds: int = 10_000
-) -> tuple[list[da.Array], int, int]:
+    seeds: list[da.Array],
+    masks: list[da.Array],
+    max_rounds: int = 10_000,
+    extra: list | None = None,
+) -> tuple[list[da.Array], int, int, list]:
     """Exact grayscale reconstruction by dilation (4-connectivity) of each
     ``seeds[c]`` under ``masks[c]``, by iterated block-local reconstruction that
     recomputes only blocks whose halo changed. The arrays (e.g. channels) are
@@ -438,9 +444,12 @@ def reconstruction(
     :param seeds: 2D seed images, all with the same chunks, values >= 0.
     :param masks: 2D mask images, one per seed, with the seeds' chunks.
     :param max_rounds: Rounds after which to give up.
-    :return: ``(results, rounds, work)``: the reconstructions (backed by
-        persisted blocks), the number of rounds and the number of blocks
-        processed (a group counts each of its blocks).
+    :param extra: Other collections to compute alongside: they are submitted
+        with round 1 (the round with the most tasks), so they fill threads that
+        later rounds leave idle, and they are computed by the time this returns.
+    :return: ``(results, rounds, work, extra)``: the reconstructions (backed by
+        persisted blocks), the number of rounds, the number of blocks processed
+        (a group counts each of its blocks), and ``extra`` persisted.
     :raises RuntimeError: If it has not converged after ``max_rounds`` rounds.
     """
     chunks = seeds[0].chunks
@@ -547,11 +556,16 @@ def reconstruction(
         # One persist for blocks and flags, so each task runs once; only the
         # flags come back to the client.
         n_out = sum(len(keys) for keys, _ in tasks)
+        n_flags = len(tasks)
         done = dask.persist(
             *[t[k] for keys, t in tasks for k in range(len(keys))],
             *[t[len(keys)] for keys, t in tasks],
+            *(extra if rounds == 1 and extra else []),
         )
-        outs_p, flags = done[:n_out], dask.compute(*done[n_out:])
+        if rounds == 1 and extra:
+            extra = list(done[n_out + n_flags :])
+        outs_p = done[:n_out]
+        flags = dask.compute(*done[n_out : n_out + n_flags])
         del done
         active = set()
         n = 0
@@ -596,8 +610,11 @@ def reconstruction(
     # in a different form, and distributed warned "Detected different
     # `run_spec`" (same values; the blocks are aliased, not copied).
     outs = _persist_all(outs)
+    # ``extra`` may read the seeds or masks by key, so it must be computed
+    # before they are released.
+    extra = _persist_all(extra) if extra else []
     del seeds_p, masks_p, edges  # every block of ``outs`` was recomputed in round 1
-    return outs, rounds, work
+    return outs, rounds, work, extra
 
 
 class Span(NamedTuple):
@@ -834,8 +851,8 @@ def _label_pass(mask_blk, geometry, *px_blks):
 
     Returns ``(summary, readback, stats)``:
 
-    - ``summary`` (for the client): the labels present (sorted), whether the
-      block has a negative label, and the readback's size in bytes.
+    - ``summary`` (for the client): the labels present (sorted; values <= 0
+      are background) and the readback's size in bytes.
     - ``readback`` (kept on the workers): ``(labels, operator)``, the block's
       :func:`_readback_operator`, or ``None`` when ``geometry`` (``(grids,
       span, new_shape)``) is ``None``.
@@ -851,12 +868,11 @@ def _label_pass(mask_blk, geometry, *px_blks):
         values[1 + c] = np.bincount(
             inv, weights=p[fg].astype(np.float64), minlength=ids.size
         )
-    negative = bool(mask_blk.min(initial=0) < 0)
     readback = None
-    if geometry is not None and not negative:
+    if geometry is not None:
         readback = (ids, _readback_operator(mask_blk, ids, *geometry))
     nbytes = 0 if readback is None else _csr_nbytes(readback[1]) + ids.nbytes
-    return (ids, negative, nbytes), readback, (ids, values)
+    return (ids, nbytes), readback, (ids, values)
 
 
 def _grid_pieces(recs, span: Span) -> list:
@@ -917,6 +933,16 @@ class _Partitions(NamedTuple):
 
     def block_bounds(self, k: int) -> list[tuple]:
         return [self.bounds[p] for p in self.of_block[k]]
+
+
+def _collect_step(done: list, values: list[list]) -> list:
+    """Unpack a step's persisted ``_partition_step`` outputs (every partition's
+    means, then every partition's Granularity values): append the values to
+    ``values`` and return the means."""
+    n = len(values)
+    for p, gran in enumerate(done[n:]):
+        values[p].append(gran)
+    return done[:n]
 
 
 def _plan_partitions(labels: np.ndarray, block_ids: list) -> _Partitions:
@@ -1005,61 +1031,77 @@ def _to_dataframe(frames: list, parts: _Partitions, columns, dtype) -> dd.DataFr
 
 
 def _background_subtracted(
-    pixels, new_shape, subsample_size, image_sample_size, element_size, chunk
-):
-    """One channel's downsampled, background-subtracted image, persisted.
+    channels: list[da.Array],
+    new_shape,
+    subsample_size,
+    image_sample_size,
+    element_size,
+    chunk,
+) -> list[da.Array]:
+    """Each channel's downsampled, background-subtracted image, persisted.
 
     Each stage is persisted and computed before the next slices it per block:
     slicing a lazy upstream per block would copy its graph into every block (the
     graph grows much faster than the image). Each stage keeps its own name until
     the result is computed, because later graphs refer to it only by key (see
-    :func:`_persist_and_wait`)."""
+    :func:`_persist_all`). A stage runs for every channel at once, so the
+    channels share each stage's tasks instead of waiting on each other."""
     if subsample_size < 1:
-        sub = resample(
-            pixels,
-            Grid(int(new_shape[0]), subsample_size, divide=True),
-            Grid(int(new_shape[1]), subsample_size, divide=True),
-            chunk,
-        )
+        rows = Grid(int(new_shape[0]), subsample_size, divide=True)
+        cols = Grid(int(new_shape[1]), subsample_size, divide=True)
+        subs = [resample(px, rows, cols, chunk) for px in channels]
     else:
-        sub = pixels
-    img = _persist_and_wait(sub.rechunk(chunk))
+        subs = list(channels)
+    imgs = _persist_all([sub.rechunk(chunk) for sub in subs])
+    del subs
     disk = skimage.morphology.disk(element_size, dtype=bool)
     if image_sample_size < 1:
         back_shape = new_shape * image_sample_size  # float, as the NumPy backend
         n_back = np.ceil(back_shape).astype(int)  # mgrid[0:float] length
-        back_small = _persist_and_wait(
-            resample(
-                img,
-                Grid(int(n_back[0]), image_sample_size, divide=True),
-                Grid(int(n_back[1]), image_sample_size, divide=True),
-                chunk,
-            )
-        )
+        rows = Grid(int(n_back[0]), image_sample_size, divide=True)
+        cols = Grid(int(n_back[1]), image_sample_size, divide=True)
+        back_small = _persist_all([resample(img, rows, cols, chunk) for img in imgs])
     else:
-        back_small = img
-    opened = _persist_and_wait(
-        _min_max_filter(_min_max_filter(back_small, disk, "min"), disk, "max")
+        back_small = imgs
+    opened = _persist_all(
+        [
+            _min_max_filter(_min_max_filter(b, disk, "min"), disk, "max")
+            for b in back_small
+        ]
     )
     if image_sample_size < 1:
-        back = resample(
-            opened,
-            Grid(int(new_shape[0]), (back_shape[0] - 1) / (new_shape[0] - 1), False),
-            Grid(int(new_shape[1]), (back_shape[1] - 1) / (new_shape[1] - 1), False),
-            chunk,
-        )
+        rows = Grid(int(new_shape[0]), (back_shape[0] - 1) / (new_shape[0] - 1), False)
+        cols = Grid(int(new_shape[1]), (back_shape[1] - 1) / (new_shape[1] - 1), False)
+        backs = [resample(o, rows, cols, chunk) for o in opened]
     else:
-        back = opened
-    out = _persist_and_wait(da.maximum(img - back.rechunk(img.chunks), 0))
-    del img, back_small, opened  # released only now that ``out`` is computed
+        backs = opened
+    out = _persist_all(
+        [
+            da.maximum(img - back.rechunk(img.chunks), 0)
+            for img, back in zip(imgs, backs, strict=True)
+        ]
+    )
+    del imgs, back_small, opened, backs  # released only now that ``out`` is computed
     return out
 
 
-# Copies of a channel's subsampled grid alive at once during the spectrum: the
-# current erosion, the previous reconstruction (the mask), the reconstruction
-# being built, and transient copies (the single-channel whole-well run peaked at
-# 3.8 grid sizes, including the Python process).
-_GRID_COPIES_PER_CHANNEL = 4
+# Memory of the spectrum, in float64 copies: per channel, of its subsampled
+# grid (the current erosion, the previous reconstruction (the mask), the
+# reconstruction being built, the previous step's readback running alongside
+# round 1, and allocator slack); and per thread, of a ``chunk`` x ``chunk``
+# block, for the task it is running (padded seed and mask, the result, inputs).
+# Conservative: a 16384 x 16384, two-channel run on 10 threads (4096 x 4096
+# grid) peaked at about 5.5 grid copies per channel plus 5 block copies per
+# thread, fitted from chunks 512 and 1024. A single-channel whole-well run
+# peaked at 3.8 grid copies in total, so large grids need less than this.
+_GRID_COPIES_PER_CHANNEL = 6
+_BLOCK_COPIES_PER_THREAD = 8
+
+
+def _scheduler_threads() -> int:
+    """Threads the active scheduler runs tasks on: every worker's, on a
+    ``distributed`` client, else this machine's CPUs (the local schedulers)."""
+    return _dask_total_threads() if _active_client() is not None else _cpu_count()
 
 
 def auto_channels_per_pass(
@@ -1067,10 +1109,12 @@ def auto_channels_per_pass(
     n_channels: int,
     reserved: int = 0,
     upcoming: int = 0,
+    chunk: int | None = None,
 ) -> tuple[int, int, str]:
     """How many channels' spectra fit in memory at once. Each channel needs about
     ``_GRID_COPIES_PER_CHANNEL`` float64 copies of its subsampled grid, from the
-    budget left after the run's other memory.
+    budget left after the run's other memory and, with ``chunk``, after
+    ``_BLOCK_COPIES_PER_THREAD`` float64 copies of a block per scheduler thread.
 
     :param grid_shape: Shape of the subsampled grid.
     :param n_channels: Number of channels to measure.
@@ -1081,13 +1125,19 @@ def auto_channels_per_pass(
         memory when workers have no limit, or total memory) is.
     :param upcoming: Bytes not yet allocated but held by the end (the result
         table and per-object state), which every budget is reduced by.
+    :param chunk: Block size on the grid, for the memory of the tasks running
+        at once (blocks are at most the grid's size); ``None`` reserves none.
     :return: ``(channels, budget bytes, budget source)``, with ``channels`` at
         least 1 and at most ``n_channels``.
     """
     per_channel = _GRID_COPIES_PER_CHANNEL * 8 * int(np.prod(grid_shape))
     budget, source = _memory_budget()
     held = 0 if source == _AVAILABLE else reserved
-    left = max(0, budget - held - upcoming)
+    tasks = 0
+    if chunk is not None:
+        h, w = (min(chunk, int(n)) for n in grid_shape)
+        tasks = _scheduler_threads() * _BLOCK_COPIES_PER_THREAD * 8 * h * w
+    left = max(0, budget - held - upcoming - tasks)
     return max(1, min(n_channels, left // per_channel)), budget, source
 
 
@@ -1099,7 +1149,7 @@ def dask_get_granularity(
     element_size: int = 10,
     granular_spectrum_length: int = 16,
     *,
-    chunk: int = 512,
+    chunk: int = 1024,
     channels_per_pass: int | None = None,
     channel_names: list[str] | None = None,
     verbose: bool = False,
@@ -1125,15 +1175,16 @@ def dask_get_granularity(
 
     **Memory.** The spectrum runs ``channels_per_pass`` channels at a time. By
     default it is the most that fit in memory (:func:`auto_channels_per_pass`):
-    each channel needs about four float64 copies of its subsampled grid,
+    each channel needs about six float64 copies of its subsampled grid,
     planned against 60% of the summed ``memory_limit`` of the active
     ``distributed`` client's workers, or of the machine's available memory
-    without one, less the result table and per-object state (about ``8 *
-    (channels * (granular_spectrum_length + 3) + 1)`` bytes per object, on the
-    workers) and the readback operators (where the budget does not already
-    exclude them). The operators hold 12 bytes per (object, grid sample) pair a
-    block's pixels touch, for the whole run: about ``12 * subsample_size**2``
-    bytes per object pixel plus object perimeters.
+    without one, less eight float64 ``chunk`` x ``chunk`` blocks per
+    scheduler thread (the tasks running at once), the result table and
+    per-object state (about ``8 * (channels * (granular_spectrum_length + 3) +
+    1)`` bytes per object, on the workers) and the readback operators (where
+    the budget does not already exclude them). The operators hold 12 bytes per
+    (object, grid sample) pair a block's pixels touch, for the whole run: about
+    ``12 * subsample_size**2`` bytes per object pixel plus object perimeters.
 
     **Reads.** ``mask`` is read once. ``pixels`` is read once by the label pass
     (each chunk once for all the channels it holds) and once per channel by the
@@ -1142,8 +1193,8 @@ def dask_get_granularity(
     fits in memory; within one read, blocks share input chunks. ``mask`` is
     rechunked to ``pixels``' spatial chunks.
 
-    :param mask: ``(H, W)`` labels: any non-negative integers (gaps and large IDs
-        are fine). A boolean mask is one object.
+    :param mask: ``(H, W)`` labels: any positive integers (gaps and large IDs
+        are fine); values <= 0 are background. A boolean mask is one object.
     :param pixels: ``(H, W)`` image, or ``(H, W, C)`` stack of channels.
     :param subsample_size: Factor to downsample the image by before measuring,
         as in cp_measure.
@@ -1155,8 +1206,8 @@ def dask_get_granularity(
     :param chunk: Block size on the subsampled grid: larger blocks mean fewer
         reconstruction rounds, smaller ones more parallelism (later rounds
         settle groups of up to 3 x 3 blocks in one task, so there should be
-        several groups per thread). 512 was fastest from 6000 x 6000 to
-        20000 x 20000 images at the default sampling.
+        several groups per thread). Each block is a task with some fixed cost,
+        so blocks much smaller than this cost more than they parallelize.
     :param channels_per_pass: Channels whose spectra are computed together, or
         ``None`` for the most that fit in memory.
     :param channel_names: Column suffixes, one per channel, unique. Defaults to
@@ -1175,9 +1226,7 @@ def dask_get_granularity(
         ``channel_names`` that are not unique or not one per channel,
         ``chunk``, ``channels_per_pass`` or ``granular_spectrum_length`` below 1,
         ``subsample_size`` or ``image_sample_size`` not above 0, or a negative
-        ``element_size``; and for negative labels, which are found by the label
-        pass (it reads the mask and pixels once, so they are not read again
-        just to check).
+        ``element_size``.
 
     :example:
 
@@ -1275,8 +1324,6 @@ def dask_get_granularity(
     summaries = dask.compute(*done[:n])
     readbacks, stats = list(done[n : 2 * n]), list(done[2 * n :])
     del tasks, done
-    if any(neg for _, neg, _ in summaries):
-        raise ValueError("labels must be non-negative")
     block_ids = [ids for ids, *_ in summaries]
     ops_bytes = sum(nbytes for *_, nbytes in summaries)
     del summaries
@@ -1316,7 +1363,11 @@ def dask_get_granularity(
     budget_note = ""
     if channels_per_pass is None:
         channels_per_pass, budget, source = auto_channels_per_pass(
-            new_shape, n_channels, reserved=ops_bytes, upcoming=table_bytes
+            new_shape,
+            n_channels,
+            reserved=ops_bytes,
+            upcoming=table_bytes,
+            chunk=chunk,
         )
         budget_note = f"{budget / 1e9:.1f} GB budget ({source}), "
     if verbose:
@@ -1335,18 +1386,13 @@ def dask_get_granularity(
     names = []
     for first in range(0, n_channels, channels_per_pass):
         group = list(range(first, min(first + channels_per_pass, n_channels)))
-        imgs = tuple(
-            [
-                _background_subtracted(
-                    channels[c],
-                    new_shape,
-                    subsample_size,
-                    image_sample_size,
-                    element_size,
-                    chunk,
-                )
-                for c in group
-            ]
+        imgs = _background_subtracted(
+            [channels[c] for c in group],
+            new_shape,
+            subsample_size,
+            image_sample_size,
+            element_size,
+            chunk,
         )
         grid_chunks = imgs[0].chunks
         means = [None] * len(parts.labels)  # the previous step's
@@ -1354,6 +1400,9 @@ def dask_get_granularity(
         # each step under the previous step's result (same values, smaller floods).
         eros, recs = list(imgs), list(imgs)
         del imgs  # only the latest erosion and reconstruction stay in memory
+        # The previous step's readback, not yet computed: it runs alongside
+        # this step's first reconstruction round instead of on its own.
+        pending: list = []
         for g in range(1, granular_spectrum_length + 1):
             eros = list(
                 dask.persist(
@@ -1363,7 +1412,11 @@ def dask_get_granularity(
                     ]
                 )
             )
-            recs, rounds, work = reconstruction(eros, recs)
+            prev_recs = recs
+            recs, rounds, work, done = reconstruction(eros, recs, extra=pending)
+            if pending:
+                means = _collect_step(done, values)
+            del prev_recs, done
             # Readback: per block with objects, its operator on its grid
             # pieces; per partition, the blocks' sums over its labels.
             pieces = {
@@ -1378,12 +1431,9 @@ def dask_get_granularity(
                     parts.labels, starts, means, parts.inputs(pieces), strict=True
                 )
             ]
-            done = _persist_all([t[i] for i in range(2) for t in steps])
-            means = done[: len(steps)]
-            for p, gran in enumerate(done[len(steps) :]):
-                values[p].append(gran)
+            pending = [t[i] for i in range(2) for t in steps]
             names.append([f"Granularity_{g}{suffixes[c]}" for c in group])
-            del pieces, steps, done
+            del pieces, steps
             if verbose:
                 n_blocks = len(grid_chunks[0]) * len(grid_chunks[1]) * len(group)
                 print(
@@ -1391,9 +1441,10 @@ def dask_get_granularity(
                     f"{work} block reconstructions ({work / n_blocks:.1f} per block)",
                     flush=True,
                 )
+        means = _collect_step(_persist_all(pending), values)  # the last readback
         # Release this group's grids before the next group's background
         # subtraction: the memory plan counts only one group's grids at a time.
-        del eros, recs, means
+        del eros, recs, means, pending
     # Building a frame briefly holds its values twice; release the per-object
     # start state first.
     del starts

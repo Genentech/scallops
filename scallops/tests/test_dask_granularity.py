@@ -259,7 +259,7 @@ def test_reconstruction_serpentine(backend, grouping, monkeypatch, request):
         if backend != "distributed"
         else nullcontext()
     ):
-        outs, rounds, work = dg.reconstruction(
+        outs, rounds, work, _ = dg.reconstruction(
             [da.from_array(s, chunks=chunk) for s in seeds],
             [da.from_array(m, chunks=chunk) for m in masks],
         )
@@ -598,19 +598,6 @@ def test_default_channel_names(small):
             f"Granularity_1_{first}",
             f"Granularity_1_{last}",
         ]
-
-
-@pytest.mark.parametrize(
-    "bad_mask",
-    [lambda m: -m, lambda m: m.astype(float)],
-    ids=["negative", "float"],
-)
-def test_invalid_labels(small, bad_mask):
-    mask, px = small
-    with pytest.raises(ValueError, match="labels must be"):
-        threads(
-            da.from_array(bad_mask(mask), chunks=100), da.from_array(px, chunks=100)
-        )
 
 
 def test_shape_mismatch(small):

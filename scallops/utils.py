@@ -384,11 +384,6 @@ def _persist_all(xs) -> list:
     return out
 
 
-def _persist_and_wait(x):
-    """:func:`_persist_all` for one collection."""
-    return _persist_all([x])[0]
-
-
 def is_dask_distributed():
     return "distributed" in dask.config.config
 
