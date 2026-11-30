@@ -59,6 +59,7 @@ between rounds), so its partitions are already in memory.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any, NamedTuple
 
@@ -205,6 +206,8 @@ def _min_max_filter(x: da.Array, footprint, kind: str) -> da.Array:
         dtype=x.dtype,
     )
 
+
+logger = logging.getLogger("scallops")
 
 _CROSS = skimage.morphology.disk(1, dtype=bool)
 
@@ -1152,7 +1155,6 @@ def dask_get_granularity(
     chunk: int = 1024,
     channels_per_pass: int | None = None,
     channel_names: list[str] | None = None,
-    verbose: bool = False,
 ) -> dd.DataFrame:
     """Granularity spectrum per object for 2D images that do not fit in memory.
 
@@ -1213,8 +1215,6 @@ def dask_get_granularity(
     :param channel_names: Column suffixes, one per channel, unique. Defaults to
         ``ch0, ch1, ...`` (zero-padded to the width of the largest index, as
         cp_measure's featurizer does) for a stack, and no suffix for a 2D image.
-    :param verbose: Print the channels per pass and, for each step, the
-        reconstruction rounds and block reconstructions.
     :return: A dask DataFrame with one row per object, indexed by its original
         label (index name ``"label"``, ascending, known divisions unless empty,
         at most ``_ROWS_PER_PARTITION`` rows per partition), and one column per
@@ -1370,16 +1370,17 @@ def dask_get_granularity(
             chunk=chunk,
         )
         budget_note = f"{budget / 1e9:.1f} GB budget ({source}), "
-    if verbose:
-        grid_gb = 8 * int(np.prod(new_shape)) / 1e9
-        print(
-            f"{channels_per_pass} channels per pass, grid chunk {chunk}: "
-            f"{grid_gb:.2f} GB grid x "
-            f"{_GRID_COPIES_PER_CHANNEL} copies per channel, {budget_note}"
-            f"{ops_bytes / 1e9:.2f} GB readback operators, "
-            f"{table_bytes / 1e9:.2f} GB results",
-            flush=True,
-        )
+    logger.info(
+        "Granularity: %d channels per pass, grid chunk %d: %.2f GB grid x "
+        "%d copies per channel, %s%.2f GB readback operators, %.2f GB results",
+        channels_per_pass,
+        chunk,
+        8 * int(np.prod(new_shape)) / 1e9,
+        _GRID_COPIES_PER_CHANNEL,
+        budget_note,
+        ops_bytes / 1e9,
+        table_bytes / 1e9,
+    )
     # Per partition, the (len(group), n) Granularity values of every step and
     # channel group, and the column names of their rows.
     values: list[list[Any]] = [[] for _ in parts.labels]  # delayed arrays
@@ -1434,13 +1435,16 @@ def dask_get_granularity(
             pending = [t[i] for i in range(2) for t in steps]
             names.append([f"Granularity_{g}{suffixes[c]}" for c in group])
             del pieces, steps
-            if verbose:
-                n_blocks = len(grid_chunks[0]) * len(grid_chunks[1]) * len(group)
-                print(
-                    f"channels {group} step {g}: {rounds} reconstruction rounds, "
-                    f"{work} block reconstructions ({work / n_blocks:.1f} per block)",
-                    flush=True,
-                )
+            n_blocks = len(grid_chunks[0]) * len(grid_chunks[1]) * len(group)
+            logger.debug(
+                "Granularity channels %s step %d: %d reconstruction rounds, "
+                "%d block reconstructions (%.1f per block)",
+                group,
+                g,
+                rounds,
+                work,
+                work / n_blocks,
+            )
         means = _collect_step(_persist_all(pending), values)  # the last readback
         # Release this group's grids before the next group's background
         # subtraction: the memory plan counts only one group's grids at a time.
