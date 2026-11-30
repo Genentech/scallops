@@ -11,6 +11,10 @@ Release Notes
       (``channel_combine``, ``channel_weights``, ``equalize_channels``). With in situ sequencing
       cycles that have no DAPI, aligning on the four base channels is a way to register the cycles
       without a nuclear channel.
+    * The ``granularity`` feature (``label_features`` and ``scallops features``) is now measured
+      on the whole image with ``dask_get_granularity``, as CellProfiler does, instead of on
+      each batch of objects, so its values change: the subsampling, background and
+      reconstruction depend on the whole image.
 
 * v1.0.3, November 20, 2026
     * When registering timepoints of the moving image to each other (no fixed image),
