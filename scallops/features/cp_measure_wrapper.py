@@ -60,10 +60,11 @@ def cp_granularity(
 def cp_colocalization(
     c1: int,
     c2: int,
-    channel_names: Sequence[str],
-    unique_labels: NDArray,
-    label_image: NDArray,
-    intensity_image: NDArray,
+    costes: bool = True,
+    channel_names: Sequence[str] | None = None,
+    unique_labels: NDArray | None = None,
+    label_image: NDArray | None = None,
+    intensity_image: NDArray | None = None,
 ) -> dict[str, Any]:
     raise NotImplementedError()
 
@@ -74,6 +75,7 @@ def _cp_colocalization_pairs(
     label_image: NDArray,
     intensity_image: NDArray,
     intensity_image_original_dtype: np.dtype,
+    costes: bool = True,
     **kwargs,
 ) -> dict[str, Any]:
     all_results = {}
@@ -89,9 +91,10 @@ def _cp_colocalization_pairs(
         img2 = intensity_image[..., c_pair[1]]
         channel_name1 = channel_names[c_pair[0]]
         channel_name2 = channel_names[c_pair[1]]
-        results.update(
-            get_correlation_costes(img1, img2, label_image, scale_max=scale_max)
-        )
+        if costes:
+            results.update(
+                get_correlation_costes(img1, img2, label_image, scale_max=scale_max)
+            )
         results.update(get_correlation_manders_fold(img1, img2, label_image))
         results.update(get_correlation_overlap(img1, img2, label_image))
         results.update(get_correlation_pearson(img1, img2, label_image))
@@ -111,6 +114,10 @@ def _cp_colocalization_pairs(
 
 def cp_intensity_distribution_radial(
     c: Sequence[int],
+    bin_count: int = 4,
+    maximum_radius: int = 100,
+    scaled: bool = True,
+    *,
     channel_names: Sequence[str],
     label_image: NDArray,
     intensity_image: NDArray,
@@ -118,7 +125,13 @@ def cp_intensity_distribution_radial(
 ) -> dict[str, Any]:
     results = {}
     for j in range(len(c)):
-        results_ = get_radial_distribution(label_image, intensity_image[..., c[j]])
+        results_ = get_radial_distribution(
+            label_image,
+            intensity_image[..., c[j]],
+            maximum_radius=maximum_radius,
+            bin_count=bin_count,
+            scaled=scaled,
+        )
         for key in results_:
             tokens = key.split("_")
             results[f"{tokens[0]}_{tokens[1]}_{channel_names[c[j]]}_{tokens[2]}"] = (
@@ -129,6 +142,8 @@ def cp_intensity_distribution_radial(
 
 def cp_intensity_distribution_zernike(
     c: Sequence[int],
+    zernike_degree: int = 9,
+    *,
     channel_names: Sequence[str],
     label_image: NDArray,
     intensity_image: NDArray,
@@ -136,7 +151,9 @@ def cp_intensity_distribution_zernike(
 ) -> dict[str, Any]:
     results = {}
     for j in range(len(c)):
-        results_ = get_radial_zernikes(label_image, intensity_image[..., c[j]])
+        results_ = get_radial_zernikes(
+            label_image, intensity_image[..., c[j]], zernike_degree=zernike_degree
+        )
         for key in results_:
             tokens = key.split("_")
             results[

@@ -3,15 +3,15 @@
 Outputs
 =======
 
-This section describes the files written by the main SCALLOPS commands. Examples are
-from processing a single image group, ``A1-102`` (well ``A1``, tile ``102``).
+This section describes the files written by the main SCALLOPS commands. As in
+:doc:`example_commands`, the examples are from processing a single image group, ``A-3``.
 
-Each image group is identified by a key built from the ``--groupby`` fields (for
-example ``A1-102`` for ``--groupby well tile``). Most commands write one output per
+Each image group is identified by a key built from the ``--groupby`` fields joined by
+``-`` (for example ``A-3`` for ``--groupby plate well``, with plate ``A`` and well ``3``). Most commands write one output per
 key, so they can be run on many groups in parallel and skip groups that already have
 output unless ``--force`` is given.
 
-Tables are written as Parquet. A path such as ``A1-102.parquet`` may be a directory of
+Tables are written as Parquet. A path such as ``A-3.parquet`` may be a directory of
 Parquet part files; read it with ``pandas.read_parquet`` or ``dask.dataframe.read_parquet``.
 
 Images and labels
@@ -26,15 +26,15 @@ or ``-cell``:
 
    segment.zarr/
    ├── images/
-   │   └── A1-102/
+   │   └── A-3/
    │       ├── .zattrs        # OME-Zarr multiscales metadata
    │       └── s0/            # full-resolution array
    └── labels/
-       ├── A1-102-nuclei/
+       ├── A-3-nuclei/
        │   └── s0/
-       ├── A1-102-cell/
+       ├── A-3-cell/
        │   └── s0/
-       └── A1-102-cytosol/
+       └── A-3-cytosol/
            └── s0/
 
 Read them with :func:`scallops.io.read_experiment`, or open a single array with
@@ -44,6 +44,73 @@ The stores can also be viewed in napari with the ``napari-ome-zarr`` plugin (ins
 
 Unless ``--no-version`` is given, commands store their command-line arguments and the
 SCALLOPS version in the output metadata.
+
+Stitching (stitch)
+------------------
+
+``scallops stitch`` writes one set of outputs per image key. With
+``--groupby plate well`` and the image key ``A-3``:
+
+.. code:: text
+
+   stitch.zarr/                  # --image-output
+   ├── images/
+   │   └── A-3/                  # fused image (c, y, x)
+   └── labels/
+       ├── A-3-mask/             # tile boundary or overlap mask
+       └── A-3-tile/             # tile source labels (only with --blend none)
+
+   report/                       # --report-output
+   ├── A-3-positions.parquet     # stitched tile positions
+   ├── A-3-eval.parquet          # overlaps between tiles after stitching
+   ├── A-3.pdf                   # QC report
+   └── A-3-channel-alignment.json  # only with --alignment-correction-channels
+
+``--no-save-image`` skips ``images/{key}`` and ``--no-save-labels`` skips both label
+arrays; ``--image-output`` is not needed when both are given.
+
+* ``images/{key}`` is the fused image with the channels selected by ``--output-channels``
+  and named by ``--channel-name`` (or the image metadata).
+* ``labels/{key}-mask`` is ``1`` everywhere except ``0`` at tile boundaries. With
+  ``--blend linear``, the regions where tiles overlap are ``0`` instead.
+* ``labels/{key}-tile`` gives, for each pixel, the ``tile`` number (see the positions table)
+  of the tile shown there; ``-1`` where there is no tile. Where tiles overlap, the tile
+  closest to the center of the well is shown.
+
+The positions table has one row per tile:
+
+====================== ==============================================================
+Column                 Description
+====================== ==============================================================
+y, x                   Top-left corner of the tile in the stitched image, in pixels
+original_y, original_x Stage position of the tile, in microns
+tile                   Tile number (0-based)
+source                 Path of the image file the tile was read from
+distance_to_center     Distance from the tile to the mean tile position, in pixels
+z_index                Z index used for the tile (when chosen per tile, e.g. with
+                       ``--z-index focus``)
+scene                  Scene of the tile (when tiles are scenes of one file)
+====================== ==============================================================
+
+Its Parquet metadata (key ``scallops``) records the stitching parameters that were used or
+determined automatically, for example ``radial_correction_k``, ``flip_y_axis``,
+``flip_x_axis``, ``swap_axes``, ``crop_width`` and ``fuse_crop_width``. ``flip_y_axis``,
+``flip_x_axis`` and ``swap_axes`` are stored as booleans and can be passed back as-is to
+``--flip-y-axis``, ``--flip-x-axis`` and ``--swap-axes``, which accept ``true``/``false`` as
+well as ``1``/``0``.
+
+The evaluation table has one row per pair of overlapping tiles after stitching: ``pair``
+(the two ``tile`` numbers), ``shift`` (offset between them, in pixels), ``fraction``
+(overlap as a fraction of tile area) and ``zncc`` (normalized cross-correlation of the
+overlap; empty with ``--no-evaluate``). It is not written when no tiles overlap enough to
+be aligned (e.g. an image with a single tile).
+
+The PDF report shows the overall ZNCC, the radial correction ``k`` (when it was estimated
+with ``--radial-correction-k auto``), the ZNCC of each overlap
+after stitching, the shift of each tile from its stage position, and the shift and
+correlation of each pairwise alignment, marking the ones that were rejected.
+
+The channel alignment record is described in :ref:`channel_alignment`.
 
 Segmentation (segment)
 ----------------------
@@ -70,11 +137,11 @@ Writes a Zarr store containing candidate spots and intermediate images:
 
    spot-detect.zarr/
    ├── images/
-   │   ├── A1-102-max/        # max filter of the LoG image, used for read calling
-   │   ├── A1-102-log/        # Laplacian of Gaussian filtered image (--save log)
-   │   └── A1-102-std/        # standard deviation over cycles (--save std)
+   │   ├── A-3-max/        # max filter of the LoG image, used for read calling
+   │   ├── A-3-log/        # Laplacian of Gaussian filtered image (--save log)
+   │   └── A-3-std/        # standard deviation over cycles (--save std)
    └── points/
-       └── A1-102-peaks.parquet
+       └── A-3-peaks.parquet
 
 ``points/{key}-peaks.parquet`` has one row per candidate spot:
 
@@ -94,10 +161,10 @@ Writes a directory with one subdirectory per output type:
 .. code:: text
 
    reads/
-   ├── reads/A1-102.parquet       # one row per spot
-   ├── labels/A1-102.parquet      # one row per cell (barcode assignment)
-   ├── bases/A1-102.parquet       # one row per spot, cycle and base (--save-bases)
-   ├── crosstalk/A1-102-w.zarr    # crosstalk correction matrix
+   ├── reads/A-3.parquet       # one row per spot
+   ├── labels/A-3.parquet      # one row per cell (barcode assignment)
+   ├── bases/A-3.parquet       # one row per spot, cycle and base (--save-bases)
+   ├── crosstalk/A-3-w.zarr    # crosstalk correction matrix
    └── spots/                     # computed peak thresholds
 
 The crosstalk matrix is written unless ``--crosstalk-correction-method none`` is used.
@@ -168,11 +235,11 @@ objects table for each image key:
 
    features/
    ├── cell/
-   │   ├── A1-102.parquet          # requested features
-   │   └── A1-102-objects.parquet  # bounding box, centroid and area
+   │   ├── A-3.parquet          # requested features
+   │   └── A-3-objects.parquet  # bounding box, centroid and area
    └── nuclei/
-       ├── A1-102.parquet
-       └── A1-102-objects.parquet
+       ├── A-3.parquet
+       └── A-3-objects.parquet
 
 Rows are labels, indexed by label ID. Columns follow CellProfiler naming,
 ``{Compartment}_{Category}_{Feature}_{Channel}``, for example
