@@ -22,27 +22,30 @@ point is :func:`dask_get_granularity`. How each stage stays exact:
    ``r = max(seed, min(dilate(r), mask))`` holds everywhere, including across
    block edges. The reconstruction is the smallest such ``r``, and ``r`` never
    exceeds it, so they are equal: the result is exact. After the first round,
-   only blocks a neighbour's new edge can raise are recomputed (some new edge
-   value, capped by the block's mask, exceeds the block's value next to it),
-   since the others are already stable, and they are settled in groups of
-   neighbouring blocks, so the number of rounds is below the number of block
-   edges a flood crosses (see :func:`reconstruction`). Step ``k`` reconstructs under step
-   ``k - 1``'s result instead of the image (a tighter mask), which gives the same
-   result: reconstructing ``ero_k`` under any mask ``m`` with ``rec_k <= m <=
-   image`` gives ``rec_k``, and ``rec_{k-1}`` is such a mask, being the
-   reconstruction of the larger seed ``ero_{k-1} >= ero_k``.
+   a block is recomputed only if a neighbour's new edge can raise it (some new
+   edge value, capped by the block's mask, exceeds the block's value next to
+   it); the others are already stable. Recomputed blocks are settled in groups
+   (3 x 3 blocks of up to 1024 pixels, 2 x 2 up to 1536, larger ones alone), so
+   a flood crosses a group's inner block edges in one round (see
+   :func:`reconstruction`). Step ``k`` reconstructs under step ``k - 1``'s
+   result instead of the image (a tighter mask), which gives the same result:
+   reconstructing ``ero_k`` under any mask ``m`` with ``rec_k <= m <= image``
+   gives ``rec_k``, and ``rec_{k-1}`` is such a mask, being the reconstruction
+   of the larger seed ``ero_{k-1} >= ero_k``.
 4. The readback (bilinear upsample + per-object mean) is linear, with geometry
    fixed across steps, so each original-resolution ``mask`` block's part of it
-   is a sparse (labels in the block x grid samples it reads) matrix, as the
+   is a sparse (labels in the block x grid samples it reads) matrix, like the
    NumPy backend's whole-image operator. These are built once, in the same pass
    that reads the mask, and kept with the scheduler; each step applies them to
    the grid pieces they read and adds the per-label partial sums across blocks.
    Objects spanning blocks need no special handling, and the mask is read once.
 
 Values match the NumPy backend up to the order of the per-object summation
-(about 1e-12 in practice; the tests require 1e-9). With numba installed, the block reconstruction uses
-cp_measure's ``reconstruction_by_dilation_2d`` (bit-identical to skimage's, and
-it releases the GIL); otherwise skimage's.
+(about 1e-12 in practice; the tests require 1e-9). With numba installed, blocks
+are reconstructed with cp_measure's ``reconstruction_by_dilation_2d``
+(bit-identical to skimage's, and it releases the GIL), and groups are settled
+with a queue started at their block edges (:func:`_rec_group`); without numba,
+both use skimage's.
 
 Limitations: 2D only; float64 arithmetic (matching cp_measure's
 ``precision="float64"``; its default keeps float32 input in float32); only
@@ -275,8 +278,9 @@ def _raises(edge, halo) -> bool:
 
 
 # Blocks per side of the groups settled in one task after the first round, and
-# the largest group side in pixels (a group task holds about 25 bytes per pixel
-# while it settles: values, mask, queue and flags; ~240 MB at 3072 x 3072).
+# the largest group side in pixels. A group task holds about 50 bytes per pixel
+# while it settles (input values and masks, their padded copies, the queue and
+# its flags, and the output blocks): ~470 MB at 3072 x 3072.
 _GROUP = 3
 _GROUP_MAX_SIDE = 3072
 
@@ -435,8 +439,9 @@ def reconstruction(
 ) -> tuple[list[da.Array], int, int, list]:
     """Exact grayscale reconstruction by dilation (4-connectivity) of each
     ``seeds[c]`` under ``masks[c]``, by iterated block-local reconstruction that
-    recomputes only blocks a neighbour's new edge can raise. The arrays (e.g. channels) are
-    independent but share each round, so one round keeps every worker busy.
+    recomputes only blocks a neighbour's new edge can raise. The arrays (e.g.
+    channels) are independent but share each round, so one round keeps every
+    worker busy.
 
     Round 1 reconstructs every block from its seed. Later rounds tile the
     blocks into groups of up to ``_GROUP`` x ``_GROUP`` (fewer when blocks are
@@ -917,8 +922,8 @@ def _apply_readback(readback, bounds, *pieces):
 # the scheduler (on the workers, on distributed) and never gather on the client.
 # ---------------------------------------------------------------------------
 
-# Rows per partition of the returned DataFrame (16 float64 features per channel:
-# about 13 MB per channel per partition).
+# Rows per partition of the returned DataFrame (at the default 16 steps, 16
+# float64 features per channel: about 13 MB per channel per partition).
 _ROWS_PER_PARTITION = 100_000
 
 
