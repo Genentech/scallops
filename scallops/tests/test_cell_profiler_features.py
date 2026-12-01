@@ -4,6 +4,7 @@ import pytest
 from cp_measure.core.measurecolocalization import (
     get_correlation_pearson,
 )
+from cp_measure.core.measuregranularity import get_granularity
 from cp_measure.multimask.measureobjectneighbors import measureobjectneighbors
 
 from scallops.features.cp_measure_wrapper import (
@@ -87,26 +88,26 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     features_scallops = label_features(
         objects_df=objects_df,
         label_image=label_image_dask,
-        features=["colocalization_0_1", "sizeshape", "intensity_0"],
+        features=["colocalization_0_1", "sizeshape", "intensity_0", "granularity_0"],
         intensity_image=intensity_image_dask,
         channel_names={0: "c0", "1": "c1"},
     ).compute()
     features_scallops = features_scallops.join(objects_df).sort_index()
 
-    features_cp = get_correlation_pearson(
+    features_cp_correlation = get_correlation_pearson(
         intensity_image[..., 0],
         intensity_image[..., 1],
         relabel_sequential(label_image),
     )
     # values are slightly different because arrays are ordered differently
-    for key in features_cp:
+    for key in features_cp_correlation:
         np.testing.assert_allclose(
-            features_cp[key],
+            features_cp_correlation[key],
             features_scallops[f"{key}_c0_c1"],
             err_msg=key,
         )
 
-    features_cp = cp_size_shape(
+    features_cp_size_shape = cp_size_shape(
         channel_names=None,
         unique_labels=None,
         label_image=relabel_sequential(label_image),
@@ -132,7 +133,7 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
         "AreaShape_CentralMoment": (2.16004992e-12, 1e-7),
     }
 
-    for key in features_cp:
+    for key in features_cp_size_shape:
         close = False
         atol = 0
         rtol = 1e-7
@@ -146,7 +147,7 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
 
         if close:
             np.testing.assert_allclose(
-                features_cp[key],
+                features_cp_size_shape[key],
                 features_scallops[key],
                 err_msg=key,
                 rtol=rtol,
@@ -154,7 +155,20 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
             )
         else:
             np.testing.assert_array_equal(
-                features_cp[key],
+                features_cp_size_shape[key],
                 features_scallops[key],
                 err_msg=key,
             )
+    # Measured on the whole image; values differ only in summation order.
+    features_cp_granularity = get_granularity(
+        relabel_sequential(label_image),
+        intensity_image[..., 0],
+    )
+    for key in features_cp_granularity:
+        np.testing.assert_allclose(
+            features_cp_granularity[key],
+            features_scallops[f"{key}_c0"],
+            rtol=1e-9,
+            atol=1e-12,
+            err_msg=key,
+        )

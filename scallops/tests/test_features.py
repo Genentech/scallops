@@ -286,45 +286,18 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
             err_msg=col,
         )
 
-    granularity_corr = {
-        "Granularity_1_Channel0": 0.7669707263790531,
-        "Granularity_2_Channel0": 0.708079650504483,
-        "Granularity_3_Channel0": 0.8048565006249228,
-        "Granularity_4_Channel0": 0.8434701570213842,
-        "Granularity_5_Channel0": 0.5569518164810956,
-        "Granularity_6_Channel0": 0.48889248582278166,
-        "Granularity_7_Channel0": 0.03472558653711264,
-        "Granularity_8_Channel0": 0.23599330835038052,
-        "Granularity_9_Channel0": 0.33041665565602335,
-        "Granularity_10_Channel0": 0.228030708229377,
-        "Granularity_11_Channel0": 0.5308047865445564,
-        "Granularity_12_Channel0": 0.25409602163975814,
-        "Granularity_13_Channel0": 0.5432208425225509,
-        "Granularity_14_Channel0": 0.3276047032986317,
-        "Granularity_15_Channel0": 0.06926131908055405,
-        "Granularity_16_Channel0": 0.09961551013469777,
-        "Granularity_1_Channel1": 0.8942633067114775,
-        "Granularity_2_Channel1": 0.8158851194443635,
-        "Granularity_3_Channel1": 0.8503500078389158,
-        "Granularity_4_Channel1": 0.8274929904889553,
-        "Granularity_5_Channel1": 0.7390270404556787,
-        "Granularity_6_Channel1": 0.6278705765850887,
-        "Granularity_7_Channel1": 0.6418237424384042,
-        "Granularity_8_Channel1": 0.4106262972911462,
-        "Granularity_9_Channel1": 0.3894869795966395,
-        "Granularity_10_Channel1": 0.31736093436726237,
-        "Granularity_11_Channel1": 0.2007458854044885,
-        "Granularity_12_Channel1": 0.24193197637221714,
-        "Granularity_13_Channel1": 0.09521042059203466,
-        "Granularity_14_Channel1": 0.10494049116568213,
-        "Granularity_15_Channel1": 0.20891756506225684,
-        "Granularity_16_Channel1": 0.18210779429405513,
-    }
-
+    # Granularity is measured on the whole image, so chunking must not change it
+    # beyond the order of the per-object summation
+    assert len(granularity_cols) > 0
     for col in granularity_cols:
-        cor = np.corrcoef(test_df[col], test_df_no_chunking[col])[0, 1]
-        expected_corr = granularity_corr[col] - 0.0001
-        assert cor >= expected_corr, f"{col}, expected: {expected_corr}, actual {cor}"
+        np.testing.assert_allclose(
+            test_df[col],
+            test_df_no_chunking[col],
+            rtol=1e-9,
+            atol=1e-12,
+            equal_nan=True,
+            err_msg=col,
+        )
 
     pd.testing.assert_frame_equal(
         test_df.drop(drop_cols, axis=1), test_df_no_chunking.drop(drop_cols, axis=1)

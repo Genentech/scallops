@@ -1,11 +1,30 @@
 import logging
 from collections.abc import Sequence
 
+import dask.array as da
+import dask.dataframe as dd
 import numpy as np
 from numpy.typing import NDArray
 from skimage.measure import regionprops
 
+from scallops.features.dask_granularity import dask_get_granularity
+
 logger = logging.getLogger("scallops")
+
+
+def get_granularity(
+    c: Sequence[int],
+    channel_names: Sequence[str],
+    label_image: da.Array,
+    intensity_image: da.Array,
+    **kwargs,
+) -> dd.DataFrame:
+    return dask_get_granularity(
+        mask=label_image,
+        pixels=intensity_image[..., list(c)],
+        channel_names=[channel_names[i] for i in c],
+        **kwargs,
+    )
 
 
 def intersects_boundary(

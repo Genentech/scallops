@@ -217,7 +217,13 @@ def label_features(
         each ROI's nucleus. A zarr or numpy array is recommended: a dask array
         works, but its chunks are recomputed by every block that reads them.
     :return: A dask DataFrame, unless `label_image` is a plain numpy array, in which case the
-        result is computed and returned as a pandas DataFrame.
+        result is computed and returned as a pandas DataFrame. Granularity is measured on the
+        whole image (not per object), with
+        :func:`~scallops.features.dask_granularity.dask_get_granularity`, which computes it
+        before this function returns: its partitions are already in memory (on the workers,
+        with a ``distributed`` client), so create the client before calling this. With
+        `normalize`, granularity converts the image to float64 (other features keep float32
+        input as float32), so its values match cp-measure's ``precision="float64"``.
     """
     is_numpy = False
     if isinstance(label_image, np.ndarray):
@@ -325,11 +331,19 @@ def label_features(
     uniform_chunk_df = None
     channel_names_delayed = delayed(channel_names_)
     UNIFORM_CHUNK_FUNC_NAMES = {"spot_count"}
+    # Measured on the whole image, not per batch of objects: granularity's
+    # subsampling, background and reconstruction depend on the full image.
+    # Each must accept ``labels`` (objects_df's labels, the objects to measure)
+    # and return a dask DataFrame indexed by label (see the call below).
+    CUSTOM_FUNC_NAMES = {"get_granularity"}
     uniform_chunk_funcs = []
+    custom_dask_funcs = []
     funcs_ = []
     for func in funcs:
         if func.func.__name__ in UNIFORM_CHUNK_FUNC_NAMES:
             uniform_chunk_funcs.append(func)
+        elif func.func.__name__ in CUSTOM_FUNC_NAMES:
+            custom_dask_funcs.append(func)
         else:
             funcs_.append(func)
     funcs = funcs_
@@ -384,7 +398,7 @@ def label_features(
         uniform_chunk_df = uniform_chunk_df.groupby(
             uniform_chunk_df.index, group_keys=False, sort=False, dropna=False
         ).agg("sum")
-
+    dask_block_df = None
     if len(funcs) > 0:
         results = []
 
@@ -440,7 +454,7 @@ def label_features(
                 )
         logger.info(f"Number of batches: {len(results):,}")
 
-        df = dd.from_delayed(
+        dask_block_df = dd.from_delayed(
             results,
             meta=_create_dd_metadata(
                 intensity_image_dtype, nchannels, normalize, channel_names_, meta_funcs
@@ -448,13 +462,68 @@ def label_features(
             verify_meta=False,
         )
         if is_numpy:
-            df = df.compute()
-
-        return df.join(uniform_chunk_df) if uniform_chunk_df is not None else df
+            dask_block_df = dask_block_df.compute()
+    results = []
+    if dask_block_df is not None:
+        results.append(dask_block_df)
     if uniform_chunk_df is not None:
-        return uniform_chunk_df
+        results.append(uniform_chunk_df)
+    if len(custom_dask_funcs) > 0:
+        label_image_dask, intensity_image_dask = _whole_image_arrays(
+            label_image, intensity_image, normalize
+        )
+        for f in custom_dask_funcs:
+            df = f(
+                c=f.keywords["c"],
+                channel_names=channel_names_,
+                label_image=label_image_dask,
+                intensity_image=intensity_image_dask,
+                # Only objects_df's objects are measured (on the whole image).
+                labels=objects_df.index.values,
+            )
+            df.index.name = "label"
+            results.append(df.compute() if is_numpy else df)
+    if len(results) == 0:
+        raise ValueError("No features to compute.")
+    df = results[0]
+    if len(results) > 1:
+        df = df.join(results[1:])
+    return df
 
-    raise ValueError("No features to compute.")
+
+def _as_dask(x: da.Array | zarr.Array | NDArray) -> da.Array:
+    if isinstance(x, da.Array):
+        return x
+    if isinstance(x, zarr.Array):
+        return da.from_zarr(x)
+    return da.from_array(x)
+
+
+def _whole_image_arrays(
+    label_image: da.Array | zarr.Array,
+    intensity_image: da.Array | Sequence[zarr.Array | NDArray],
+    normalize: bool,
+) -> tuple[da.Array, da.Array]:
+    """The label image and the ``(y, x, c)`` intensity image as dask arrays, for
+    features measured on the whole image. A sequence of zarr or numpy arrays is
+    stacked with its leading dimensions flattened into channels, as
+    ``nchannels`` counts them (and as :func:`_img_from_zarrs` stacks them)."""
+    label_image = _as_dask(label_image)
+    if not isinstance(intensity_image, da.Array):
+        stacks = [
+            _as_dask(img).reshape((-1,) + tuple(img.shape[-2:]))
+            for img in intensity_image
+        ]
+        intensity_image = da.moveaxis(da.concatenate(stacks, axis=0), 0, -1)
+    if normalize:
+        intensity_image = intensity_image.map_blocks(
+            skimage.util.img_as_float,
+            dtype=np.float64
+            if not np.issubdtype(intensity_image.dtype, np.floating)
+            else intensity_image.dtype,
+        )
+
+    return label_image, intensity_image
 
 
 def normalize_features(features: Iterable[str]) -> set[str]:

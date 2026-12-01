@@ -357,8 +357,90 @@ def _dask_total_threads() -> int:
         return _cpu_count()
 
 
+def _active_client():
+    """The ``distributed`` client dask will compute with, or ``None`` when the
+    active scheduler is a local one (no client, or one overridden by e.g.
+    ``dask.config.set(scheduler="threads")``)."""
+    try:
+        from distributed import default_client
+
+        client = default_client()
+    except (ImportError, ValueError):
+        return None
+    return client if dask.base.get_scheduler() == client.get else None
+
+
+def _persist_all(xs) -> list:
+    """Persist the collections ``xs`` and wait until they are computed. On a
+    ``distributed`` client ``persist`` returns before computing, and a graph
+    that refers to persisted data only by key loses it once the persisted
+    object is dropped ("lost dependencies"), so intermediates must stay
+    referenced until this returns."""
+    out = list(dask.persist(*xs))
+    if _active_client() is not None:  # local schedulers compute in persist
+        from distributed import wait
+
+        wait(out)
+    return out
+
+
 def is_dask_distributed():
     return "distributed" in dask.config.config
+
+
+# Fraction of the memory to plan for: distributed's default "target" threshold,
+# where workers start spilling to disk.
+_MEMORY_FRACTION = 0.6
+
+# The budget source measured now, net of what this process already holds.
+_AVAILABLE = "available system memory"
+
+# Available memory on this machine while a distributed client is active but some
+# worker has no memory limit. Collections persisted on the workers are held
+# there (possibly on other machines), so this amount does not exclude them.
+_AVAILABLE_CLIENT = "available system memory on the client (workers have no limit)"
+
+
+def _memory_budget() -> tuple[int, str]:
+    """Bytes of memory to plan for, ``_MEMORY_FRACTION`` of a measured amount,
+    and where that amount came from: the summed ``memory_limit`` of the active
+    ``distributed`` client's workers; or, when dask is not computing on a
+    client or a worker has no limit, the machine's available memory now (psutil,
+    or ``sysconf`` on Linux), else its total memory, else 4 GB. Available memory
+    changes with what else is running, so the plan can differ between runs. With
+    a client active, available memory is labelled ``_AVAILABLE_CLIENT``, since it
+    does not exclude what the workers hold."""
+    client = _active_client()
+    available = _AVAILABLE
+    if client is not None:
+        available = _AVAILABLE_CLIENT
+        try:
+            workers = client.scheduler_info(n_workers=-1)["workers"].values()
+        except TypeError:  # older distributed without n_workers
+            workers = client.scheduler_info()["workers"].values()
+        limits = [w.get("memory_limit") or 0 for w in workers]
+        if limits and all(limits):
+            return int(sum(limits) * _MEMORY_FRACTION), f"{len(limits)} workers"
+    try:
+        import psutil
+
+        return (
+            int(psutil.virtual_memory().available * _MEMORY_FRACTION),
+            available,
+        )
+    except ImportError:
+        pass
+    for name, source in (
+        ("SC_AVPHYS_PAGES", available),  # Linux; not macOS
+        ("SC_PHYS_PAGES", "total system memory"),
+    ):
+        try:
+            pages = os.sysconf(name) * os.sysconf("SC_PAGE_SIZE")
+        except (ValueError, OSError, AttributeError):
+            continue
+        if pages > 0:
+            return int(pages * _MEMORY_FRACTION), source
+    return int(4e9 * _MEMORY_FRACTION), "4 GB default (memory size unknown)"
 
 
 @decorator
