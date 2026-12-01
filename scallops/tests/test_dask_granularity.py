@@ -8,6 +8,7 @@ import dask
 import dask.array as da
 import dask.dataframe as dd
 import numpy as np
+import pandas as pd
 import pytest
 import scipy.ndimage as ndi
 from cp_measure.core.measuregranularity import get_granularity as gran_np
@@ -438,6 +439,162 @@ def test_labels_with_gaps(run):
     dense, _, _ = relabel_sequential(sparse)
     ref = gran_np(dense, px, granular_spectrum_length=6, **params)
     assert max_diff(ref, df) < TOL
+
+
+def test_selected_labels(run, monkeypatch):
+    """With ``labels``, only the selected objects get rows, with exactly (bit
+    for bit) the values they get from the whole mask: the image (unselected
+    objects included) is still processed whole, and each object's sums are
+    added over its own blocks in block order, whatever the partitions (small
+    here, so the selection changes them). Order, duplicates, background and
+    labels absent from the mask do not matter."""
+    monkeypatch.setattr(dg, "_ROWS_PER_PARTITION", 7)
+    mask, px = scene((500, 600), seed=5)
+    params = {
+        "subsample_size": 0.5,
+        "image_sample_size": 0.5,
+        "element_size": 4,
+        "granular_spectrum_length": 6,
+        "chunk": 50,
+    }
+    ref = gran_np(mask, px, **{k: v for k, v in params.items() if k != "chunk"})
+    present = np.unique(mask[mask > 0])
+    chosen = present[::3]
+    mask_d = da.from_array(mask, chunks=128)
+    px_d = da.from_array(px, chunks=(128, 100))
+    full = run(mask_d, px_d, **params)
+    df = run(
+        mask_d,
+        px_d,
+        labels=np.r_[chosen[::-1], chosen[:2], 0, -4, 10**6],
+        **params,
+    )
+    np.testing.assert_array_equal(df.index, chosen)
+    pd.testing.assert_frame_equal(df, full.loc[chosen], check_exact=True)
+    rows = np.searchsorted(present, chosen)
+    assert max_diff({k: v[rows] for k, v in ref.items()}, df) < TOL
+
+
+def test_selected_labels_are_the_only_objects(small, monkeypatch):
+    """Unselected objects get no readback rows or statistics."""
+    mask, px = small
+    full = threads(
+        da.from_array(mask, chunks=100),
+        da.from_array(px, chunks=100),
+        granular_spectrum_length=2,
+    )
+    seen = []
+    build = dg._readback_operator
+
+    def recording(mask_blk, ids, *args):
+        seen.append(ids)
+        assert set(np.unique(mask_blk[mask_blk > 0])) <= {2, 5}
+        return build(mask_blk, ids, *args)
+
+    monkeypatch.setattr(dg, "_readback_operator", recording)
+    df = threads(
+        da.from_array(mask, chunks=100),
+        da.from_array(px, chunks=100),
+        granular_spectrum_length=2,
+        labels=[5, 2],
+    )
+    assert list(df.index) == [2, 5]
+    assert set(np.concatenate(seen)) == {2, 5}
+    pd.testing.assert_frame_equal(df, full.loc[[2, 5]], check_exact=True)
+
+
+@pytest.mark.parametrize("labels", [[], [0], [10**6]], ids=["empty", "bg", "absent"])
+def test_no_selected_labels(small, labels):
+    mask, px = small
+    df = threads(
+        da.from_array(mask, chunks=100),
+        da.from_array(px, chunks=100),
+        granular_spectrum_length=3,
+        labels=labels,
+    )
+    assert df.shape == (0, 3)
+    assert df.index.name == "label"
+
+
+def test_empty_selection_returns_early(small, monkeypatch):
+    """No geometry or mask pass when nothing can be selected."""
+    mask, px = small
+
+    def fail(*args):
+        raise AssertionError("built readback geometry")
+
+    monkeypatch.setattr(dg, "_readback_geometry", fail)
+    df = threads(
+        da.from_array(mask, chunks=100),
+        da.from_array(px, chunks=100),
+        granular_spectrum_length=2,
+        labels=[0, -1],
+    )
+    assert df.shape == (0, 2)
+
+
+def test_selection_normalization():
+    """Sorted, unique, positive and in the mask's dtype; object-dtype integers
+    are accepted; values outside the dtype's range cannot be objects."""
+    big = 2**63 + 5  # above int64 and float64's exact integers
+    for labels, dtype, want in [
+        ([5, 2, 2, 0, -3], np.int32, [2, 5]),
+        (np.array([3, 1], dtype=object), np.int32, [1, 3]),
+        (pd.Index([7, 4], dtype=object), np.uint16, [4, 7]),
+        ([2, 70_000], np.uint16, [2]),
+        (np.array([big, big + 1], np.uint64), np.uint64, [big, big + 1]),
+        (np.array([big], np.uint64), np.int64, []),
+        # Mixed integer types as objects (numpy alone would infer float64).
+        (np.array([np.uint64(5), np.int64(3)], dtype=object), np.int32, [3, 5]),
+        (np.array([-1, 2**64 - 1, 4], dtype=object), np.uint64, [4, 2**64 - 1]),
+        ([], np.int32, []),
+    ]:
+        got = dg._selection(labels, np.dtype(dtype))
+        assert got.dtype == dtype
+        np.testing.assert_array_equal(got, np.array(want, dtype))
+    for bad in (
+        [1.5],
+        [1.0],
+        np.array(["a"], dtype=object),
+        np.array([2, 1.0], dtype=object),
+        np.array([True], dtype=object),
+        [True],
+    ):
+        with pytest.raises(ValueError, match="labels must be integers"):
+            dg._selection(bad, np.dtype(np.int32))
+
+
+def test_selected_large_uint64_labels(small):
+    """IDs above 2**63 in a uint64 mask are selected exactly: no comparison
+    goes through float64 (adjacent IDs here differ by less than its
+    precision)."""
+    mask, px = small
+    base = np.uint64(2**63 + 5)
+    big = np.where(mask > 0, mask.astype(np.uint64) + base, np.uint64(0))
+    chosen = np.unique(big[big > 0])[[1, 2]]  # adjacent IDs
+    df = threads(
+        da.from_array(big, chunks=100),
+        da.from_array(px, chunks=100),
+        granular_spectrum_length=2,
+        labels=chosen,
+    )
+    np.testing.assert_array_equal(df.index, chosen)
+    full = threads(
+        da.from_array(big, chunks=100),
+        da.from_array(px, chunks=100),
+        granular_spectrum_length=2,
+    )
+    pd.testing.assert_frame_equal(df, full.loc[chosen], check_exact=True)
+
+
+def test_non_integer_selected_labels(small):
+    mask, px = small
+    with pytest.raises(ValueError, match="labels must be integers"):
+        threads(
+            da.from_array(mask, chunks=100),
+            da.from_array(px, chunks=100),
+            labels=[1.5],
+        )
 
 
 def touching_borders():

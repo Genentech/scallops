@@ -54,7 +54,12 @@ image whose subsampled grid has an axis below 2 samples gives NaN for every
 object.
 
 Labels can be any positive integers (gaps and large IDs are fine); values <= 0
-are background. The result is a dask DataFrame indexed by the original labels
+are background. ``labels`` restricts the objects measured: the others are
+dropped in the pass that reads the mask (treated as background there), so no
+per-object operator, statistic or output row is built for them, while the
+subsampling, background and reconstruction still use the whole image (they
+never read the mask), so selected objects keep their values. The result is a
+dask DataFrame indexed by the original labels
 (ascending, the order cp_measure's entry points give after relabelling to
 ``1..N``), with known divisions. Each partition is a contiguous range of labels,
 built where its values were computed: per-object values stay with the scheduler
@@ -67,6 +72,7 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 from typing import Any, NamedTuple
 
 import dask
@@ -77,6 +83,7 @@ import pandas as pd
 import scipy.ndimage
 import scipy.sparse
 import skimage.morphology
+from numpy.typing import ArrayLike
 
 from scallops.utils import (
     _AVAILABLE,
@@ -856,10 +863,57 @@ def _csr_nbytes(op) -> int:
     return op.data.nbytes + op.indices.nbytes + op.indptr.nbytes
 
 
-def _label_pass(mask_blk, geometry, *px_blks):
+def _sorted_unique(arr: np.ndarray) -> np.ndarray:
+    """``np.unique(arr)`` for a 1D array, without its cost on large inputs
+    (about 20x a sort for 5M labels on numpy 2.5): returned as is when already
+    strictly increasing (e.g. a sorted index), else sorted and deduplicated."""
+    if arr.size < 2 or bool((arr[1:] > arr[:-1]).all()):
+        return arr
+    arr = np.sort(arr)
+    return arr[np.r_[True, arr[1:] != arr[:-1]]]
+
+
+def _selection(labels: ArrayLike, dtype: np.dtype) -> np.ndarray:
+    """``labels`` as the sorted, unique labels a mask of ``dtype`` can hold
+    (values <= 0 or outside ``dtype``'s range cannot be objects), in
+    ``dtype``, so blocks compare them without casting. Integers stored as
+    objects (e.g. an object-dtype pandas index) are accepted.
+
+    :raises ValueError: If ``labels`` are not integers."""
+    arr = np.asarray(labels).ravel()
+    if arr.size == 0:
+        return np.empty(0, dtype)
+    info = np.iinfo(dtype)
+    lo, hi = max(1, info.min), info.max
+    if arr.dtype == object:
+        # Element by element: numpy would infer float64 for a mix such as
+        # np.uint64 and np.int64, or negatives with values above int64.
+        values = []
+        for x in arr:
+            if isinstance(x, (bool, np.bool_)):
+                raise ValueError("labels must be integers, got bool")
+            try:
+                v = operator.index(x)
+            except TypeError:
+                raise ValueError(
+                    f"labels must be integers, got {type(x).__name__}"
+                ) from None
+            if lo <= v <= hi:
+                values.append(v)
+        return _sorted_unique(np.array(values, dtype))
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"labels must be integers, got dtype {arr.dtype!r}")
+    arr = arr[(arr >= lo) & (arr <= hi)]
+    return _sorted_unique(arr.astype(dtype))
+
+
+def _label_pass(mask_blk, geometry, selected, *px_blks):
     """One pass over a ``mask`` block and every channel's pixels in it.
     ``px_blks`` are the ``(c, h, w)`` chunks of ``pixels`` over the block, in
     channel order, so each input chunk is read once for all its channels.
+    Labels not in ``selected`` (sorted, unique, non-empty, in the mask's dtype;
+    or ``None`` for every label) are treated as background: they get no
+    counts, sums or readback rows.
 
     Returns ``(summary, readback, stats)``:
 
@@ -873,6 +927,21 @@ def _label_pass(mask_blk, geometry, *px_blks):
       per-label pixel sums."""
     fg = mask_blk > 0
     ids, inv = np.unique(mask_blk[fg], return_inverse=True)
+    if selected is not None:
+        # Binary search in the sorted selection: O(len(ids) log len(selected))
+        # per block, cheap even when the selection is every object of a well.
+        pos = np.searchsorted(selected, ids)
+        keep = selected[np.minimum(pos, selected.size - 1)] == ids
+        if not keep.all():
+            # Unselected objects become background here, so the readback
+            # operator below has no rows (or work) for them. The kept pixels'
+            # positions in the new ``ids`` follow from ``keep`` (no new sort).
+            kept = keep[inv]
+            fg[fg] = kept
+            inv = (np.cumsum(keep) - 1)[inv[kept]]
+            ids = ids[keep]
+            if geometry is not None:
+                mask_blk = np.where(fg, mask_blk, 0)
     stack = px_blks[0] if len(px_blks) == 1 else np.concatenate(px_blks)
     values = np.empty((1 + stack.shape[0], ids.size))
     values[0] = np.bincount(inv, minlength=ids.size)
@@ -1164,6 +1233,7 @@ def dask_get_granularity(
     chunk: int = 1024,
     channels_per_pass: int | None = None,
     channel_names: list[str] | None = None,
+    labels: ArrayLike | None = None,
 ) -> dd.DataFrame:
     """Granularity spectrum per object for 2D images that do not fit in memory.
 
@@ -1183,6 +1253,17 @@ def dask_get_granularity(
     An object whose raw mean intensity is at or below float64 eps gets NaN
     (cp_measure's default ``zero_signal_policy="nan"``), as does every object
     when the subsampled image has an axis below 2 samples.
+
+    **Selected objects.** With ``labels``, only those objects are measured:
+    the others get no rows, and no per-object work (counts, start means,
+    readback operators, per-step sums) is done or held for them. The image is
+    still processed whole, as without ``labels``: the subsampling, background
+    and reconstruction see every pixel, including the unselected objects'. A
+    selected object therefore gets exactly (bit for bit) the values it gets
+    without ``labels``: its sums are added over its own blocks in block
+    order, whichever other objects share its partition. This is cheaper than
+    measuring every object and dropping rows when the selection is a small
+    part of the mask.
 
     **Memory.** The spectrum runs ``channels_per_pass`` channels at a time. By
     default it is the most that fit in memory (:func:`auto_channels_per_pass`),
@@ -1230,14 +1311,19 @@ def dask_get_granularity(
     :param channel_names: Column suffixes, one per channel, unique. Defaults to
         ``ch0, ch1, ...`` (zero-padded to the width of the largest index, as
         cp_measure's featurizer does) for a stack, and no suffix for a 2D image.
+    :param labels: Objects to measure (integers, in any order, duplicates
+        ignored), or ``None`` for every object in ``mask``. Values <= 0
+        (background) or outside ``mask``'s dtype are ignored, and labels absent
+        from ``mask`` get no row.
     :return: A dask DataFrame with one row per object, indexed by its original
         label (index name ``"label"``, ascending, known divisions unless empty,
-        at most ``_ROWS_PER_PARTITION`` rows per partition), and one column per
-        feature. Its partitions are computed before it returns and stay with the
-        scheduler (on the workers, on distributed), so e.g. ``to_parquet``
-        writes them from there; the client never holds the whole table. A mask
-        without objects gives an empty DataFrame with the same columns.
-    :raises ValueError: For non-integer labels, mismatched shapes,
+        at most ``_ROWS_PER_PARTITION`` rows per partition; only the selected
+        ones with ``labels``), and one column per feature. Its partitions are
+        computed before it returns and stay with the scheduler (on the workers,
+        on distributed), so e.g. ``to_parquet`` writes them from there; the
+        client never holds the whole table. A mask without objects (or without
+        selected ones) gives an empty DataFrame with the same columns.
+    :raises ValueError: For non-integer ``mask`` or ``labels``, mismatched shapes,
         ``channel_names`` that are not unique or not one per channel,
         ``chunk``, ``channels_per_pass`` or ``granular_spectrum_length`` below 1,
         ``subsample_size`` or ``image_sample_size`` not above 0, or a negative
@@ -1274,7 +1360,8 @@ def dask_get_granularity(
     if mask.dtype == bool:
         mask = mask.astype(np.uint8)
     elif not np.issubdtype(mask.dtype, np.integer):
-        raise ValueError(f"labels must be an integer array, got dtype {mask.dtype!r}")
+        raise ValueError(f"mask must be an integer array, got dtype {mask.dtype!r}")
+    selected = None if labels is None else _selection(labels, mask.dtype)
     single = pixels.ndim == 2
     if pixels.ndim not in (2, 3) or mask.shape != pixels.shape[:2]:
         raise ValueError("mask (H, W) and pixels (H, W) or (H, W, C) are required")
@@ -1295,6 +1382,8 @@ def dask_get_granularity(
         for sfx in suffixes
         for g in range(1, granular_spectrum_length + 1)
     ]
+    if selected is not None and selected.size == 0:
+        return dd.from_pandas(_empty_frame(columns, mask.dtype), npartitions=1)
     channels = [pixels[c].astype(np.float64) for c in range(n_channels)]
     mask = mask.rechunk(channels[0].chunks)
     orig_shape = np.array(mask.shape)
@@ -1322,11 +1411,15 @@ def dask_get_granularity(
     # Each task takes the whole (C, h, w) stack over its block, as the chunks
     # of ``pixels`` (which share the mask's spatial chunks), so a chunk holding
     # several channels is read once rather than once per channel.
+    # Unselected objects are dropped in this pass (treated as background), so
+    # nothing downstream of it sees them; the image itself is not masked.
+    # The selection is one shared task (sent once, not embedded in every block).
+    selected_d = None if selected is None else dask.persist(dask.delayed(selected))[0]
     px_blocks = pixels.to_delayed()  # (channel chunks, row blocks, column blocks)
     n_cols = px_blocks.shape[2]
     tasks = [
         dask.delayed(_label_pass, nout=3)(
-            m, geo, *px_blocks[:, k // n_cols, k % n_cols]
+            m, geo, selected_d, *px_blocks[:, k // n_cols, k % n_cols]
         )
         for k, (m, geo) in enumerate(
             zip(mask.to_delayed().ravel(), geometries, strict=True)
@@ -1342,11 +1435,12 @@ def dask_get_granularity(
     block_ids = [ids for ids, *_ in summaries]
     ops_bytes = sum(nbytes for *_, nbytes in summaries)
     del summaries
-    labels = np.unique(np.concatenate(block_ids)) if block_ids else np.empty(0, int)
-    if labels.size == 0:
+    # The labels present (and selected): ``labels`` is the caller's selection.
+    present = np.unique(np.concatenate(block_ids)) if block_ids else np.empty(0, int)
+    if present.size == 0:
         return dd.from_pandas(_empty_frame(columns, mask.dtype), npartitions=1)
-    parts = _plan_partitions(labels, block_ids)
-    del labels
+    parts = _plan_partitions(present, block_ids)
+    del present
     if not measurable:
         frames = _persist_all(
             [dask.delayed(_nan_frame)(lp, columns) for lp in parts.labels]

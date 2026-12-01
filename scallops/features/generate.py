@@ -333,6 +333,8 @@ def label_features(
     UNIFORM_CHUNK_FUNC_NAMES = {"spot_count"}
     # Measured on the whole image, not per batch of objects: granularity's
     # subsampling, background and reconstruction depend on the full image.
+    # Each must accept ``labels`` (objects_df's labels, the objects to measure)
+    # and return a dask DataFrame indexed by label (see the call below).
     CUSTOM_FUNC_NAMES = {"get_granularity"}
     uniform_chunk_funcs = []
     custom_dask_funcs = []
@@ -476,13 +478,10 @@ def label_features(
                 channel_names=channel_names_,
                 label_image=label_image_dask,
                 intensity_image=intensity_image_dask,
+                # Only objects_df's objects are measured (on the whole image).
+                labels=objects_df.index.values,
             )
             df.index.name = "label"
-            # Rows for objects_df's labels only: whole-image features measure
-            # every label in the mask. The divisions stay known. An empty mask
-            # gives an empty frame without divisions, with nothing to select.
-            if df.known_divisions:
-                df = df.loc[objects_df.index]
             results.append(df.compute() if is_numpy else df)
     if len(results) == 0:
         raise ValueError("No features to compute.")
