@@ -476,8 +476,36 @@ def zero_signal():
     return mask, px
 
 
+def quantised():
+    """Pixels on 5 levels, so the reconstruction floods across wide plateaus of
+    equal values (ties) instead of strictly ordered pixels."""
+    mask, px = scene((400, 500), seed=22)
+    return mask, np.round(px * 4) / 4
+
+
+def non_convex_objects():
+    """Labelled components of a thresholded smooth field: irregular, non-convex
+    objects with holes and concavities, many spanning several blocks."""
+    rng = np.random.default_rng(23)
+    shape = (400, 500)
+    blobs = ndi.binary_opening(ndi.gaussian_filter(rng.random(shape), 4) > 0.5)
+    mask, _ = ndi.label(blobs)
+    return mask.astype(np.int32), scene(shape, seed=23)[1]
+
+
 EDGE_CASES = {
     # name: (scene, mask chunks, pixel chunks, grid chunk, parameters)
+    "quantised": (quantised, 90, 90, 30, {}),
+    "non-convex": (non_convex_objects, 90, 90, 30, {}),
+    # subsample_size > 1 does not upsample: as in cp_measure, any value >= 1
+    # measures the image at its own size.
+    "subsample-above-1": (
+        lambda: scene((200, 240), seed=24),
+        64,
+        64,
+        70,
+        {"subsample_size": 1.5, "element_size": 4},
+    ),
     "touching-borders": (touching_borders, 64, 64, 30, {}),
     "touching-borders-no-subsample": (
         touching_borders,
@@ -514,6 +542,39 @@ def test_edge_cases_match_numpy(run, case):
     )
     assert list(df.index) == list(range(1, int(mask.max()) + 1))
     assert max_diff(ref, df) < TOL
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int32])
+def test_integer_pixels_match_numpy(run, dtype):
+    """Integer pixels are used as float64 values, not rescaled: they match
+    cp_measure given the same values as float64."""
+    mask, px = scene((300, 400), seed=25)
+    ints = (px * min(np.iinfo(dtype).max, 65535)).astype(dtype)
+    params = {"granular_spectrum_length": 4}
+    df = run(
+        da.from_array(mask, chunks=100),
+        da.from_array(ints, chunks=100),
+        chunk=40,
+        **params,
+    )
+    assert max_diff(gran_np(mask, ints.astype(np.float64), **params), df) < TOL
+
+
+def test_default_chunk_matches_numpy():
+    """The default grid chunk (1024) on a grid of several blocks, as in
+    production: without subsampling, a 2100 x 2200 image is a 3 x 3 grid of
+    blocks, with short last blocks on both axes."""
+    mask, px = scene((2100, 2200), seed=21)
+    params = {
+        "subsample_size": 1.0,
+        "image_sample_size": 0.25,
+        "element_size": 4,
+        "granular_spectrum_length": 3,
+    }
+    df = threads(
+        da.from_array(mask, chunks=512), da.from_array(px, chunks=512), **params
+    )
+    assert max_diff(gran_np(mask, px, **params), df) < TOL
 
 
 def test_zero_signal_objects_are_nan(run):

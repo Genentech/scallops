@@ -4,14 +4,16 @@ Reproduces ``cp_measure.core.measuregranularity.get_granularity`` (NumPy backend
 for 2D images that do not fit in memory, without approximating anything. The entry
 point is :func:`dask_get_granularity`. How each stage stays exact:
 
-1. Every resampling step evaluates the whole image's sample grid inside each
-   block: a block computes its global sample coordinates and reads only the source
-   rows/columns they touch. Subtracting the integer block offset from a
-   coordinate is exact in floating point, so each sample is bit-identical to the
-   whole-image ``map_coordinates`` call.
+1. Resampling: each output block computes its own slice of the whole image's
+   sample coordinates and reads only the source rows/columns they touch.
+   Subtracting the integer block offset from a coordinate is exact in floating
+   point, so each sample is bit-identical to the whole-image
+   ``map_coordinates`` call.
 2. The background opening and the per-step erosion are min/max filters with a
-   fixed radius, so ``map_overlap`` with ``boundary="nearest"`` (the code's
-   ``mode="nearest"``) gives identical values.
+   fixed radius, so ``map_overlap`` with ``boundary="nearest"`` gives identical
+   values. cp_measure's opening uses ``mode="nearest"``; its erosion uses
+   skimage's default ``mode="reflect"``, which is the same for its radius-1
+   footprint.
 3. Reconstruction is a flood fill, so it is computed by **iterated block-local
    reconstruction**: each round reconstructs a block with a 1-pixel halo of its
    neighbours' current edge values. Every round's result is >= the seed, >= the
@@ -19,11 +21,12 @@ point is :func:`dask_get_granularity`. How each stage stays exact:
    real paths under the mask). Once no block's edge can raise a neighbour,
    ``r = max(seed, min(dilate(r), mask))`` holds everywhere, including across
    block edges. The reconstruction is the smallest such ``r``, and ``r`` never
-   exceeds it, so they are equal: the result is exact. The number of rounds is
-   about the number of blocks a flood crosses. After the first round, a block
-   is recomputed only if a neighbour's new edge can raise it (some new edge
+   exceeds it, so they are equal: the result is exact. After the first round,
+   only blocks a neighbour's new edge can raise are recomputed (some new edge
    value, capped by the block's mask, exceeds the block's value next to it),
-   since otherwise it is already stable. Step ``k`` reconstructs under step
+   since the others are already stable, and they are settled in groups of
+   neighbouring blocks, so the number of rounds is below the number of block
+   edges a flood crosses (see :func:`reconstruction`). Step ``k`` reconstructs under step
    ``k - 1``'s result instead of the image (a tighter mask), which gives the same
    result: reconstructing ``ero_k`` under any mask ``m`` with ``rec_k <= m <=
    image`` gives ``rec_k``, and ``rec_{k-1}`` is such a mask, being the
@@ -37,24 +40,24 @@ point is :func:`dask_get_granularity`. How each stage stays exact:
    Objects spanning blocks need no special handling, and the mask is read once.
 
 Values match the NumPy backend up to the order of the per-object summation
-(below 4e-12 in the checks). With numba installed, the block reconstruction uses
+(about 1e-12 in practice; the tests require 1e-9). With numba installed, the block reconstruction uses
 cp_measure's ``reconstruction_by_dilation_2d`` (bit-identical to skimage's, and
 it releases the GIL); otherwise skimage's.
 
-Limitations: 2D only; float64 arithmetic (the NumPy backend keeps float32 input
-in float32); only ``zero_signal_policy="nan"``; and no batch input. As in the NumPy backend, an
+Limitations: 2D only; float64 arithmetic (matching cp_measure's
+``precision="float64"``; its default keeps float32 input in float32); only
+``zero_signal_policy="nan"``; and no batch input. As in the NumPy backend, an
 image whose subsampled grid has an axis below 2 samples gives NaN for every
 object.
 
 Labels can be any positive integers (gaps and large IDs are fine); values <= 0
-are background. The result
-is a dask DataFrame indexed by the original labels (ascending, the order
-cp_measure's entry points give after relabelling to ``1..N``), with known
-divisions. Each partition is a contiguous range of labels, built where its
-values were computed: per-object values stay with the scheduler (on the
-workers, on distributed) throughout, and the client holds only the labels.
-The values are computed when it is returned (the reconstruction needs results
-between rounds), so its partitions are already in memory.
+are background. The result is a dask DataFrame indexed by the original labels
+(ascending, the order cp_measure's entry points give after relabelling to
+``1..N``), with known divisions. Each partition is a contiguous range of labels,
+built where its values were computed: per-object values stay with the scheduler
+(on the workers, on distributed) throughout, and the client holds only the
+labels. The values are computed before it returns (the reconstruction needs
+results between rounds), so its partitions are already in memory.
 """
 
 from __future__ import annotations
@@ -432,14 +435,15 @@ def reconstruction(
 ) -> tuple[list[da.Array], int, int, list]:
     """Exact grayscale reconstruction by dilation (4-connectivity) of each
     ``seeds[c]`` under ``masks[c]``, by iterated block-local reconstruction that
-    recomputes only blocks whose halo changed. The arrays (e.g. channels) are
+    recomputes only blocks a neighbour's new edge can raise. The arrays (e.g. channels) are
     independent but share each round, so one round keeps every worker busy.
 
-    Round 1 reconstructs every block from its seed. Later rounds settle groups
-    of up to ``_GROUP`` x ``_GROUP`` neighbouring blocks (fewer when blocks are
-    larger than ``_GROUP_MAX_SIDE / _GROUP``) around each block whose halo
-    changed, in one task, so a flood crosses the group's inner block edges in
-    one round; the grouping shifts by one block each round. Each block is a
+    Round 1 reconstructs every block from its seed. Later rounds tile the
+    blocks into groups of up to ``_GROUP`` x ``_GROUP`` (fewer when blocks are
+    larger than ``_GROUP_MAX_SIDE / _GROUP``) and settle, in one task each, the
+    groups holding a block to recompute, so a flood crosses the group's inner
+    block edges in one round; the tiling shifts by one block each round, so
+    edges between groups in one round are inside a group in the next. Each block is a
     fixed point by then, so only pixels on block edges can be out of balance:
     with numba, the group is settled by a queue started there, whose cost
     follows the pixels that change (:func:`_rec_group`).
@@ -1176,32 +1180,37 @@ def dask_get_granularity(
     when the subsampled image has an axis below 2 samples.
 
     **Memory.** The spectrum runs ``channels_per_pass`` channels at a time. By
-    default it is the most that fit in memory (:func:`auto_channels_per_pass`):
-    each channel needs about six float64 copies of its subsampled grid,
-    planned against 60% of the summed ``memory_limit`` of the active
+    default it is the most that fit in memory (:func:`auto_channels_per_pass`),
+    where each channel needs about six float64 copies of its subsampled grid.
+    The budget is 60% of the summed ``memory_limit`` of the active
     ``distributed`` client's workers, or of the machine's available memory
-    without one, less eight float64 ``chunk`` x ``chunk`` blocks per
-    scheduler thread (the tasks running at once), the result table and
-    per-object state (about ``8 * (channels * (granular_spectrum_length + 3) +
-    1)`` bytes per object, on the workers) and the readback operators (where
-    the budget does not already exclude them). The operators hold 12 bytes per
-    (object, grid sample) pair a block's pixels touch, for the whole run: about
-    ``12 * subsample_size**2`` bytes per object pixel plus object perimeters.
+    without one, less:
+
+    - eight float64 ``chunk`` x ``chunk`` blocks per scheduler thread (the
+      tasks running at once);
+    - the result table and per-object state, about ``8 * (channels *
+      (granular_spectrum_length + 3) + 1)`` bytes per object, on the workers;
+    - the readback operators, where the budget does not already exclude them.
+      They are held for the whole run, at 12 bytes per (object, grid sample)
+      pair a block's pixels touch: about ``12 * subsample_size**2`` bytes per
+      object pixel, plus object perimeters.
 
     **Reads.** ``mask`` is read once. ``pixels`` is read once by the label pass
-    (each chunk once for all the channels it holds) and once per channel by the
-    downsampling, so a chunk holding ``k`` channels is read ``k + 1`` times. It
-    should be cheap to re-read (e.g. zarr on local disk) or persisted when it
-    fits in memory; within one read, blocks share input chunks. ``mask`` is
-    rechunked to ``pixels``' spatial chunks.
+    (each chunk once for all the channels it holds) and once per pass of
+    ``channels_per_pass`` channels by the downsampling, so each chunk is read
+    ``1 + passes`` times. It should be cheap to re-read (e.g. zarr on local
+    disk) or persisted when it fits in memory; within one read, blocks share
+    input chunks. ``mask`` is rechunked to ``pixels``' spatial chunks.
 
     :param mask: ``(H, W)`` labels: any positive integers (gaps and large IDs
         are fine); values <= 0 are background. A boolean mask is one object.
     :param pixels: ``(H, W)`` image, or ``(H, W, C)`` stack of channels.
-    :param subsample_size: Factor to downsample the image by before measuring,
-        as in cp_measure.
-    :param image_sample_size: Further downsampling factor for the background
-        estimate, as in cp_measure.
+    :param subsample_size: Scale of the measurement grid relative to the image
+        (0.25 keeps a quarter of each axis), as in cp_measure. Values >= 1 do not
+        upsample: the image is measured at its own size.
+    :param image_sample_size: Scale of the background estimate's grid relative
+        to the measurement grid, as in cp_measure. Values >= 1 estimate the
+        background on the measurement grid itself.
     :param element_size: Radius of the opening that removes the background, on
         the background grid, as in cp_measure.
     :param granular_spectrum_length: Number of erosion steps, one column each.
@@ -1209,7 +1218,8 @@ def dask_get_granularity(
         reconstruction rounds, smaller ones more parallelism (later rounds
         settle groups of up to 3 x 3 blocks in one task, so there should be
         several groups per thread). Each block is a task with some fixed cost,
-        so blocks much smaller than this cost more than they parallelize.
+        so blocks much smaller than the default (1024) cost more than they
+        parallelize.
     :param channels_per_pass: Channels whose spectra are computed together, or
         ``None`` for the most that fit in memory.
     :param channel_names: Column suffixes, one per channel, unique. Defaults to
