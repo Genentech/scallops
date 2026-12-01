@@ -14,8 +14,12 @@ from scallops.features.cp_measure_wrapper import (
     cp_intensity_distribution_zernike,
     cp_size_shape,
 )
-from scallops.features.neighbors import neighbors
-from scallops.features.other import corr_region, get_granularity, intersects_boundary
+from scallops.features.other import (
+    corr_region,
+    get_granularity,
+    intersects_boundary,
+    neighbors,
+)
 from scallops.features.puncta import puncta
 from scallops.features.spots import spot_count
 from scallops.features.texture import haralick, pftas
