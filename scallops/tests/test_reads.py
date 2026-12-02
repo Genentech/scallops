@@ -1153,6 +1153,91 @@ def test_assign_barcodes_to_labels_distributed(client):
 
 
 @pytest.mark.basecalls
+def test_encoding_entry():
+    from scallops.cli.pooled_if_sbs_main import _encoding_entry
+
+    assert _encoding_entry("A=11") == ("A", (1, 1))
+    assert _encoding_entry("G=000") == ("G", (0, 0, 0))
+    for value in ["A", "A=", "=11", "A=12", "AB=10"]:
+        with pytest.raises(argparse.ArgumentTypeError):
+            _encoding_entry(value)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize(
+    "encoding,decoder,match",
+    [
+        ([("AB", (1, 1)), ("C", (1, 0))], "em", "single characters"),
+        ([("A", (1, 1)), ("A", (1, 0))], "em", "Duplicate"),
+        ([("A", (1, 1)), ("C", (1,))], "em", "bits"),
+        ([("A", (1, 0)), ("C", (1, 0))], "em", "different channels"),
+        ([("A", (1, 0)), ("G", (0, 0)), ("T", (0, 0))], "em", "no channel"),
+        ([("A", (1, 1)), ("C", (1, 0))], "max", "at most one channel"),
+        ([("A", (1, 0)), ("G", (0, 0))], "max", "every channel"),
+    ],
+)
+def test_validate_encoding(encoding, decoder, match):
+    from scallops.cli.pooled_if_sbs import _validate_encoding
+
+    with pytest.raises(ValueError, match=match):
+        _validate_encoding(encoding, n_channels=2, decoder=decoder)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("decoder", ["em", "polar", "se"])
+def test_decode_reads_2_color(decoder):
+    """The reads command decodes 2-color data given an encoding."""
+    from scallops.cli.pooled_if_sbs import _decode_reads
+
+    encoding = [("G", (0, 0)), ("T", (0, 1)), ("A", (1, 1)), ("C", (1, 0))]
+    spots, truth = _simulate_spots([bits for _, bits in encoding], list("GTAC"), seed=1)
+    spots = spots.assign_coords(c=["red", "green"])
+    barcodes = pd.DataFrame({"barcode": ["".join(row) for row in truth[:100]]})
+    reads = _decode_reads(spots, barcodes, decoder=decoder, encoding=encoding)
+    assert np.mean(_calls(reads) == truth) > 0.95
+    assert reads["barcode_match"].iloc[:100].mean() > 0.5
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("decoder", ["max", "em", "polar", "se"])
+def test_decode_reads_dark_base(decoder):
+    """3-color data with a base that fires no channel, channels not in base order."""
+    from scallops.cli.pooled_if_sbs import _decode_reads
+
+    encoding = [("T", (0, 1, 0)), ("A", (1, 0, 0)), ("C", (0, 0, 1)), ("G", (0, 0, 0))]
+    spots, truth = _simulate_spots([bits for _, bits in encoding], list("TACG"))
+    spots = spots.assign_coords(c=["ch1", "ch2", "ch3"])
+    barcodes = pd.DataFrame({"barcode": ["".join(row) for row in truth[:100]]})
+    # the max decoder's threshold is relative to the raw maximum, which includes the
+    # simulated background (0.1-0.3 of the signal)
+    reads = _decode_reads(
+        spots, barcodes, decoder=decoder, encoding=encoding, dark_base_threshold=0.5
+    )
+    calls = _calls(reads)
+    assert np.mean(calls[truth != "G"] == truth[truth != "G"]) > 0.99
+    assert np.mean(calls == truth) > 0.95  # se calls G less well (0.87) than others
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_decode_em_no_reads(use_dask):
+    """An image with no spots gives an empty reads data frame, as decode_max does."""
+    x = np.zeros((0, 4, 4))
+    spots = xr.DataArray(
+        da.from_array(x) if use_dask else x,
+        dims=("read", "t", "c"),
+        coords={"read": np.arange(0), "peak": ("read", np.zeros(0)), "c": list("GTAC")},
+    )
+    barcodes = pd.DataFrame({"barcode": ["GTAC"]})
+    reads = decode_em(spots, barcodes=barcodes)
+    expected = decode_max(spots, barcodes=barcodes)
+    if use_dask:
+        reads, expected = reads.compute(), expected.compute()
+    assert len(reads) == 0
+    assert list(reads.columns) == list(expected.columns)
+
+
+@pytest.mark.basecalls
 def test_auto_read_chunk_size():
     from scallops.cli.pooled_if_sbs_main import _read_chunk_size
     from scallops.reads import _auto_read_chunk_size

@@ -2252,6 +2252,24 @@ def _decode_em_chunk(
     return df
 
 
+def _decode_no_reads_chunk(
+    spots: NDArray,
+    meta_df: pd.DataFrame,
+    whitelist: NDArray | None,
+    offset: slice | None,
+) -> pd.DataFrame:
+    """Reads data frame with no rows, for spots with no reads."""
+    df = meta_df.iloc[:0].copy()
+    df.index.name = None
+    df["barcode"] = pd.Series(dtype=object)
+    df["Q"] = pd.Series(dtype=object)
+    df["Q_mean"] = pd.Series(dtype=np.float64)
+    df["Q_min"] = pd.Series(dtype=np.float64)
+    if whitelist is not None:
+        df["barcode_match"] = pd.Series(dtype=bool)
+    return df
+
+
 _EM_PROBE_READS = 50_000  # reads each restart is first run on
 _AUTO_FIT_QUANTILES = (0.5, 0.75, 0.9, 0.95, 0.98, 0.99)
 _AUTO_FIT_READS = 50_000  # fit reads per candidate quantile
@@ -2508,6 +2526,9 @@ def decode_em(
         metadata and columns ``barcode``, ``Q`` (per-cycle quality scores),
         ``Q_mean``, ``Q_min``, and ``barcode_match`` when ``barcodes`` is given.
     """
+    if model is None and spots.sizes["read"] == 0:
+        # nothing to fit a model to
+        return _decode(spots=spots, barcodes=barcodes, f=_decode_no_reads_chunk)
     if model is None:
         if use_whitelist and barcodes is not None:
             fit_kwargs.setdefault("whitelist", barcodes["barcode"].values)
