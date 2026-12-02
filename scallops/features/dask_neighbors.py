@@ -687,7 +687,7 @@ def _block_results(
                     )
                 )
         if n_far > 0:
-            logger.info(
+            logger.debug(
                 f"Neighbors: {n_far:,} blocks are far from objects (halo > "
                 f"{max_halo:,} px); their nearest objects are found with a k-d tree."
             )
@@ -702,7 +702,7 @@ def _block_results(
             else:
                 done.append(res)
         if len(failed) > 0:
-            logger.info(
+            logger.debug(
                 f"Neighbors: {len(failed):,} blocks need a larger halo "
                 f"(up to {max(h for _, h in failed):,} px)."
             )
