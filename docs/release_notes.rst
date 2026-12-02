@@ -3,6 +3,9 @@ Release Notes
 *****************
 
 * Unreleased
+    * Fix REML in ``random_effects_meta_analysis_mannwhitneyu``. Tau squared is estimated
+      from effects centered on their weighted mean, and the confidence interval uses the
+      square root of the combined variance. Both results change.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
       ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted

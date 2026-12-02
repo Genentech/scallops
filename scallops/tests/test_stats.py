@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 from scallops.stats import (
     auc_variance_exact,
@@ -169,5 +170,33 @@ def test_random_effects_meta_analysis_mannwhitneyu_reml():
         [0.1, 0.05, 0.025],
         estimation_method="reml",
     )
-    assert result.tau_squared == 0
+    np.testing.assert_allclose(result.tau_squared, 0, atol=1e-8)
     assert result.ci[0] < result.combined_effect < result.ci[1]
+
+
+@pytest.mark.stats
+def test_random_effects_meta_analysis_mannwhitneyu_reml_heterogeneous():
+    # common language effects 0.1, 0.8 and 0.1, so the studies disagree
+    u_statistics = [90, 1280, 250]
+    sample_sizes = [(30, 30), (40, 40), (50, 50)]
+    alpha = 0.05
+    result = random_effects_meta_analysis_mannwhitneyu(
+        u_statistics,
+        sample_sizes,
+        [0.2, 0.01, 0.3],
+        estimation_method="reml",
+        alpha=alpha,
+    )
+    assert result.tau_squared > 0
+    # df is len(cles) - 1, and the half-width uses the square root of the variance
+    half_width = stats.t.ppf(1 - alpha / 2, len(u_statistics) - 1) * np.sqrt(
+        result.combined_variance
+    )
+    np.testing.assert_allclose(
+        result.ci,
+        (result.combined_effect - half_width, result.combined_effect + half_width),
+    )
+    wrong_half_width = stats.t.ppf(1 - alpha / 2, len(u_statistics) - 1) * (
+        result.combined_variance
+    )
+    assert abs((result.ci[1] - result.ci[0]) - 2 * wrong_half_width) > 1e-6
