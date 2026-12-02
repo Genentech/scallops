@@ -591,6 +591,17 @@ def test_peak_thresholds_from_reads():
 
 
 @pytest.mark.basecalls
+@pytest.mark.parametrize(
+    "Q_mean,warns", [(0.0, True), (100.0, True), (np.arange(100.0) + 11, False)]
+)
+def test_peak_thresholds_from_reads_good_share_warning(caplog, Q_mean, warns):
+    df = pd.DataFrame({"peak": np.arange(100.0), "Q_mean": Q_mean})
+    with caplog.at_level("WARNING", logger="scallops"):
+        peak_thresholds_from_reads(df)
+    assert ("cannot separate good from bad reads" in caplog.text) == warns
+
+
+@pytest.mark.basecalls
 def test_peak_thresholds_from_reads_empty():
     df = pd.DataFrame({"peak": np.zeros(0), "Q_mean": np.zeros(0)})
     df_cutoff = peak_thresholds_from_reads(df)

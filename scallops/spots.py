@@ -151,13 +151,20 @@ def peak_thresholds_from_reads(
     )
 
 
+# warn when fewer or more than this share of reads have Q_mean >= Q_cutoff
+_MIN_GOOD_SHARE = 0.01
+_MAX_GOOD_SHARE = 0.99
+
+
 def _peak_thresholds_from_reads(
     df_reads: pd.DataFrame, Q_cutoff: float = 60
 ) -> pd.DataFrame:
     """Calculate recall, precision, f1, and accuracy for different cutoff value of peaks.
 
     Reads with `Q_mean >= Q_cutoff` are treated as positives. Peaks are sorted once and
-    the confusion matrix at each threshold is computed from cumulative counts.
+    the confusion matrix at each threshold is computed from cumulative counts. Logs a
+    warning when almost no reads or almost all reads are positives, since the
+    thresholds then cannot separate good from bad reads.
 
     :param df_reads: Data frame containing reads.
     :param Q_cutoff: Threshold for binarization of reads.
@@ -191,6 +198,12 @@ def _peak_thresholds_from_reads(
                 "fn": zeros,
                 "f0.5": nan,
             }
+        )
+    good_share = n_good / n
+    if good_share < _MIN_GOOD_SHARE or good_share > _MAX_GOOD_SHARE:
+        logger.warning(
+            f"{good_share:.1%} of reads have Q_mean >= {Q_cutoff}, so the peak "
+            "threshold cannot separate good from bad reads and may be arbitrary."
         )
     thresholds = np.quantile(peak_sorted, q)
     n_under = np.searchsorted(
