@@ -91,7 +91,7 @@ def test_meta_analysis_mannwhitneyu():
         U_statistics, sample_sizes
     )
     # U values far below n1 * n2 / 2 are a strong signal
-    assert combined_p_value < 1e-50
+    np.testing.assert_allclose(combined_p_value, 1.9403184e-54, rtol=1e-6)
     # Check combined effect size
     np.testing.assert_almost_equal(combined_effect_size, 23.36891079)
 
@@ -109,6 +109,21 @@ def test_meta_analysis_mannwhitneyu_null():
         [1300, 1900, 2600], sample_sizes
     )
     np.testing.assert_allclose(combined_p_value, 0.42102630, rtol=1e-6)
+    # the same shifts below the null mean give the same two-tailed p-value
+    combined_p_value, _ = fixed_effects_meta_analysis_mannwhitneyu(
+        [1200, 1700, 2300], sample_sizes
+    )
+    np.testing.assert_allclose(combined_p_value, 0.42102630, rtol=1e-6)
+
+
+@pytest.mark.stats
+def test_meta_analysis_mannwhitneyu_zero_u():
+    sample_sizes = [(50, 50), (60, 60), (70, 70)]
+    # U == 0 is the strongest possible effect, so it must not be dropped
+    combined_p_value, _ = fixed_effects_meta_analysis_mannwhitneyu(
+        [0, 1800, 2450], sample_sizes
+    )
+    np.testing.assert_allclose(combined_p_value, 6.4637319e-10, rtol=1e-6)
 
 
 @pytest.mark.stats

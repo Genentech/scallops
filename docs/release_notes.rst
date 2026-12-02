@@ -2,6 +2,11 @@
 Release Notes
 *****************
 
+* Unreleased
+    * ``fixed_effects_meta_analysis_mannwhitneyu`` centers each Mann-Whitney U on its null
+      mean before combining studies, and keeps studies where U is 0. P-values from this
+      function change.
+
 * v1.0.2, November 9, 2026
     * The ``norm-features`` and ``rank-features`` commands are replaced by the new ``pert-map``
       command, with subcommands ``normalize``, ``filter``, ``rank``, ``aggregate``, ``pca``,
