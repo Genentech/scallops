@@ -2,12 +2,20 @@
 API
 ************
 
-SCALLOPS provides an extensive API that supports data reading, writing, processing, and visualization,
-enabling users to work with OPS data efficiently, and be able to customize it to their needs.
+The Python API exposes the building blocks behind the ``scallops`` command line, so each step of an
+optical pooled screen analysis can be run, inspected, or customized from Python. It covers reading
+and writing images and experiments, registration and stitching, segmentation, in situ sequencing
+decoding (pixel- and spot-based), per-object feature extraction, and visualization.
+
+Images are handled as `xarray <https://xarray.dev>`_ and `dask <https://www.dask.org>`_ arrays, so
+most functions compute lazily and in chunks: they scale from a single tile in memory to whole wells
+on a cluster. Feature extraction returns pandas or dask DataFrames; feature normalization, ranking,
+and aggregation work on `AnnData <https://anndata.readthedocs.io>`_ objects.
 
 Experiment Data Structure
 =========================
-The core data structure used to organize and handle experiments.
+:class:`~scallops.experiment.elements.Experiment` maps keys (for example a well and tile,
+``A01-102``) to images and labels. :func:`~scallops.io.read_experiment` returns one.
 
 .. autosummary::
     :toctree: generated
@@ -17,7 +25,9 @@ The core data structure used to organize and handle experiments.
 
 Reading
 =======
-Modules for reading and handling input data, including image data, barcode data, and spatial information.
+Read images (TIFF, ND2, other Bio-Formats-supported formats, and OME-Zarr), whole experiments,
+barcode libraries, and in situ sequencing reads, and convert between physical and pixel
+coordinates using image metadata.
 
 .. autosummary::
     :toctree: generated
@@ -34,7 +44,8 @@ Modules for reading and handling input data, including image data, barcode data,
 
 Writing
 =======
-Functions for saving images and metadata in various formats.
+Save experiments and images as OME-Zarr or OME-TIFF, build ImageJ hyperstacks, and export
+per-object crops.
 
 .. autosummary::
     :toctree: generated
@@ -48,8 +59,11 @@ Functions for saving images and metadata in various formats.
 
 
 Features
-===================
-Tools to extract and analyze features from regions of interest, such as nuclei .
+========
+Locate labeled objects (for example nuclei or cells), measure per-object features such as
+intensity, size and shape, texture, colocalization, and granularity, then normalize the features,
+rank them for each perturbation against a reference (for example non-targeting controls), and
+aggregate them per perturbation.
 
 .. autosummary::
     :toctree: generated
@@ -61,49 +75,51 @@ Tools to extract and analyze features from regions of interest, such as nuclei .
     scallops.features.agg.agg_features
 
 
-
 Registration
 ============
-Modules for image alignment and registration.
+Align images across channels, cycles, and imaging rounds, and apply the resulting transforms to
+images and labels.
 
 Cross-Correlation
--------------------------------
-    Alignment based on `SKimage' phase cross correlation`_
+-----------------
+Translation-only alignment with scikit-image's `phase cross-correlation`_, within and between
+cycles.
 
-        .. autosummary::
-            :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-            scallops.registration.crosscorrelation.align_image
-            scallops.registration.crosscorrelation.align_images
-
+    scallops.registration.crosscorrelation.align_image
+    scallops.registration.crosscorrelation.align_images
 
 ITK
------------------
-    Alignment based on ITK_
+---
+Registration with ITK_ (elastix), configured by an elastix parameter object, of single images or
+time series to a reference time point, and transforming images and labels with the result.
 
-        .. autosummary::
-            :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-            scallops.registration.itk.itk_align
-            scallops.registration.itk.itk_align_to_reference_time
-            scallops.registration.itk.itk_transform_image
-            scallops.registration.itk.itk_transform_labels
-
+    scallops.registration.itk.itk_align
+    scallops.registration.itk.itk_align_to_reference_time
+    scallops.registration.itk.itk_transform_image
+    scallops.registration.itk.itk_transform_labels
 
 Landmarks
--------------------------------
-    Find matching landmarks between two images
+---------
+Find matching landmarks between two images by template matching over a grid. ITK registration
+uses them to compute an initial transform between imaging rounds.
 
-        .. autosummary::
-            :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-            scallops.registration.landmarks.find_landmarks
-            scallops.registration.landmarks.match_template
+    scallops.registration.landmarks.find_landmarks
+    scallops.registration.landmarks.match_template
 
 
 Pixel-Based Decoding
 ====================
-Functions for decoding images at the pixel level using codebooks.
+Decode barcodes pixel by pixel: reshape a multi-cycle image into per-pixel intensity vectors,
+normalize them, and match each to the nearest codeword in a codebook.
 
 .. autosummary::
     :toctree: generated
@@ -113,20 +129,51 @@ Functions for decoding images at the pixel level using codebooks.
     scallops.codebook.image_to_codes
     scallops.codebook.unit_norm
 
+
 Spot-Based Decoding
 ===================
-Tools for decoding sequencing spots and assigning them to barcodes and labels.
+In situ sequencing by synthesis (SBS): detect sequencing spots, call a base per spot and cycle,
+match the resulting reads to a barcode library, and assign barcodes to cells.
+
+Spot Detection
+--------------
+Filter the sequencing images, find candidate spots, and choose a peak threshold.
 
 .. autosummary::
     :toctree: generated
 
+    scallops.spots.find_peaks
+    scallops.spots.max_filter
+    scallops.spots.normalize_base_intensities
+    scallops.spots.peak_thresholds_from_bases
+    scallops.spots.peak_thresholds_from_reads
+    scallops.spots.std
+    scallops.spots.transform_log
+
+Base Calling
+------------
+Correct channel crosstalk, call bases from spot intensities, and score their quality.
+
+.. autosummary::
+    :toctree: generated
 
     scallops.reads.apply_channel_crosstalk_matrix
+    scallops.reads.channel_crosstalk_matrix
+    scallops.reads.decode_max
+    scallops.reads.peaks_to_bases
+    scallops.reads.quality_softmax
+
+Barcodes
+--------
+Match reads to a barcode library (correcting mismatches), estimate chance matches with decoy
+barcodes, assign barcodes to labels, and join the result with phenotype tables.
+
+.. autosummary::
+    :toctree: generated
+
     scallops.reads.assign_barcodes_to_labels
     scallops.reads.barcode_n_unique_bases
     scallops.reads.barcode_to_prefix
-    scallops.reads.base_counts
-    scallops.reads.channel_crosstalk_matrix
     scallops.reads.correct_mismatches
     scallops.reads.decode_em
     scallops.reads.decode_max
@@ -137,19 +184,17 @@ Tools for decoding sequencing spots and assigning them to barcodes and labels.
     scallops.reads.make_decoy_barcodes
     scallops.reads.make_encoding
     scallops.reads.merge_sbs_phenotype
-    scallops.reads.peaks_to_bases
-    scallops.reads.quality_softmax
+
+Quality Control
+---------------
+Summarize base and read statistics, and base-call mismatches against the barcode library.
+
+.. autosummary::
+    :toctree: generated
+
+    scallops.reads.base_counts
     scallops.reads.read_statistics
     scallops.reads.summarize_base_call_mismatches
-    scallops.spots.find_peaks
-    scallops.spots.max_filter
-    scallops.spots.normalize_base_intensities
-    scallops.spots.peak_thresholds_from_bases
-    scallops.spots.peak_thresholds_from_reads
-    scallops.spots.std
-    scallops.spots.transform_log
-
-
 
 
 Segmentation
@@ -157,53 +202,63 @@ Segmentation
 
 Nuclei Segmentation
 -------------------
-    Segmentation tools for identifying nuclei in images, using popular algorithms such as Stardist.
+Segment nuclei with Cellpose, StarDist, or watershed.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.segmentation.cellpose.segment_nuclei_cellpose
-        scallops.segmentation.stardist.segment_nuclei_stardist
-        scallops.segmentation.watershed.segment_nuclei_watershed
-
+    scallops.segmentation.cellpose.segment_nuclei_cellpose
+    scallops.segmentation.stardist.segment_nuclei_stardist
+    scallops.segmentation.watershed.segment_nuclei_watershed
 
 Cell Segmentation
--------------------
-    Tools for segmenting cells, using various algorithms, including watershed and propagation methods.
+-----------------
+Segment cells with Cellpose, or by propagation or watershed from nuclei, which matches each
+cell's label to its nucleus's.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.segmentation.cellpose.segment_cells_cellpose
-        scallops.segmentation.propagation.segment_cells_propagation
-        scallops.segmentation.watershed.segment_cells_watershed
+    scallops.segmentation.cellpose.segment_cells_cellpose
+    scallops.segmentation.propagation.segment_cells_propagation
+    scallops.segmentation.watershed.segment_cells_watershed
 
-Utilities
-==========
-    Segmentation utility functions.
+Segmentation Utilities
+----------------------
+Prepare segmentation input (channel summaries, thresholds, masks), filter and clean up labels,
+and match labels between segmentations (for example nuclei to cells) by overlap.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
+
+    scallops.segmentation.util.assign_labels_by_overlap
+    scallops.segmentation.util.close_labels
+    scallops.segmentation.util.cyto_channel_summary
+    scallops.segmentation.util.image2mask
+    scallops.segmentation.util.label_overlap
+    scallops.segmentation.util.relabel_by_assignment
+    scallops.segmentation.util.remove_boundary_labels
+    scallops.segmentation.util.remove_labels
+    scallops.segmentation.util.remove_labels_regionprops
+    scallops.segmentation.util.remove_masked_regions
+    scallops.segmentation.util.remove_small_objects_std
+    scallops.segmentation.util.threshold_quantile
 
 
-        scallops.segmentation.util.close_labels
-        scallops.segmentation.util.cyto_channel_summary
-        scallops.segmentation.util.image2mask
-        scallops.segmentation.util.label_overlap
-        scallops.segmentation.util.assign_labels_by_overlap
-        scallops.segmentation.util.relabel_by_assignment
-        scallops.segmentation.util.remove_boundary_labels
-        scallops.segmentation.util.remove_labels
-        scallops.segmentation.util.remove_labels_regionprops
-        scallops.segmentation.util.remove_masked_regions
-        scallops.segmentation.util.remove_small_objects_std
-        scallops.segmentation.util.threshold_quantile
+Stitching Utilities
+===================
+Helpers for stitched images.
+
+.. autosummary::
+    :toctree: generated
+
+    scallops.stitch.utils.tile_overlap_mask
 
 
-
-Xarray/Experiment Custom Operations
-=====================================
-Custom operations for working with Xarray and experiments.
+Xarray and Experiment Operations
+================================
+Apply a function over every combination of an xarray DataArray's dimension values (for example
+each time point and channel), or over every image in one or more experiments.
 
 .. autosummary::
     :toctree: generated
@@ -213,87 +268,95 @@ Custom operations for working with Xarray and experiments.
     scallops.experiment.util.map_images
 
 
-
 Visualization
 =============
-Visualization utilities for creating composite images, plots, and segmentation visuals.
+Plots and viewers for images, labels, sequencing results, and feature distributions.
 
 Composites
------------
+----------
+Additive-blended color composites of images and experiments, and montages of labeled objects.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.visualize.composite.experiment_composite
-        scallops.visualize.composite.imcomposite
-        scallops.visualize.composite.label_montage
+    scallops.visualize.composite.experiment_composite
+    scallops.visualize.composite.imcomposite
+    scallops.visualize.composite.label_montage
 
+Crosstalk
+---------
+Pairwise scatter plots of channel intensities, for inspecting crosstalk between sequencing
+channels.
 
-Cross-talk
------------
+.. autosummary::
+    :toctree: generated
 
-    .. autosummary::
-        :toctree: generated
-
-        scallops.visualize.crosstalk.pairwise_channel_scatter_plot
+    scallops.visualize.crosstalk.pairwise_channel_scatter_plot
 
 Distributions
 -------------
+Compare feature distributions and effect sizes across perturbations.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.visualize.distribution.cdf_plot
-        scallops.visualize.distribution.comparative_effect_scatter
-        scallops.visualize.distribution.ridge_plot
-        scallops.visualize.distribution.volcano_plot
+    scallops.visualize.distribution.cdf_plot
+    scallops.visualize.distribution.comparative_effect_scatter
+    scallops.visualize.distribution.ridge_plot
+    scallops.visualize.distribution.volcano_plot
 
 Heatmaps
------------
+--------
+Heatmaps of base-call mismatches, read identity per cell, and per-well or per-tile summary
+statistics laid out by plate.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.visualize.heatmap.base_call_mismatches_heatmap
-        scallops.visualize.heatmap.in_situ_identity_matrix_plot
-        scallops.visualize.heatmap.plate_heatmap
-        scallops.visualize.heatmap.plot_well_aggregated_heatmaps
+    scallops.visualize.heatmap.base_call_mismatches_heatmap
+    scallops.visualize.heatmap.in_situ_identity_matrix_plot
+    scallops.visualize.heatmap.plate_heatmap
+    scallops.visualize.heatmap.plot_well_aggregated_heatmaps
 
 Histograms
------------
+----------
+Histograms of channel intensities and of barcode reads per cell.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.visualize.histogram.channel_hist_plot
-        scallops.visualize.histogram.in_situ_barcode_hist_plot
+    scallops.visualize.histogram.channel_hist_plot
+    scallops.visualize.histogram.in_situ_barcode_hist_plot
 
-Imshow
+Images
 ------
+Image montages at feature percentiles, whole-plate image layouts, and tile positions over a
+stitched image.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.visualize.imshow.plot_percentile_montage
-        scallops.visualize.imshow.plot_plate
-        scallops.visualize.imshow.tiles_over_stitch
+    scallops.visualize.imshow.plot_percentile_montage
+    scallops.visualize.imshow.plot_plate
+    scallops.visualize.imshow.tiles_over_stitch
 
 Napari
------------
+------
+View images, experiments, and base calls in napari_, and estimate radial lens distortion
+interactively.
 
-    .. autosummary::
-        :toctree: generated
+.. autosummary::
+    :toctree: generated
 
-        scallops.visualize.napari.imnapari
-        scallops.visualize.napari.experiment_napari
-        scallops.visualize.napari.add_bases
-        scallops.visualize.napari.radial_distortion_estimation
+    scallops.visualize.napari.imnapari
+    scallops.visualize.napari.experiment_napari
+    scallops.visualize.napari.add_bases
+    scallops.visualize.napari.radial_distortion_estimation
 
-
-
-Visualization Utilities
-=======================
-Additional utilities for visualizing multicolor labels and channels.
+Plot Utilities
+--------------
+Per-channel contrast thresholds, and axis labels drawn in several colors (for example one per
+channel).
 
 .. autosummary::
     :toctree: generated
@@ -302,19 +365,9 @@ Additional utilities for visualizing multicolor labels and channels.
     scallops.visualize.utils.multicolor_labels
 
 
-Stitching Utilities
-===================
-Utilities specifically for stitching operations.
-
-.. autosummary::
-    :toctree: generated
-
-    scallops.stitch.utils.tile_overlap_mask
-
-
 Datasets
-===================
-Builtin datasets for testing
+========
+Example datasets, downloaded and cached on first use, for tutorials and testing.
 
 .. autosummary::
     :toctree: generated
@@ -322,5 +375,6 @@ Builtin datasets for testing
     scallops.datasets.example_feature_summary_stats
     scallops.datasets.feldman_2019_small
 
-.. _`SKimage' phase cross correlation`: https://scikit-image.org/docs/stable/api/skimage.registration.html#skimage.registration.phase_cross_correlation
+.. _`phase cross-correlation`: https://scikit-image.org/docs/stable/api/skimage.registration.html#skimage.registration.phase_cross_correlation
 .. _ITK: https://itk.org/Doxygen/html/RegistrationPage.html
+.. _napari: https://napari.org

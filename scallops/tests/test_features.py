@@ -212,7 +212,6 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
             label_image=da.from_array(label_image, chunks=(100, 100)),
             features=features,
             normalize=False,
-            overlap=20,
         )
         .compute()
         .sort_index()
@@ -245,7 +244,6 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     ]
     # columns that are not equal if computed in chunks
 
-    neighbors_cols = test_df.columns[test_df.columns.str.contains("Neighbors")].tolist()
     granularity_cols = test_df.columns[
         test_df.columns.str.contains("Granularity")
     ].tolist()
@@ -259,8 +257,7 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     spots_cols = test_df.columns[test_df.columns.str.contains("Spots_Count")].tolist()
 
     drop_cols = (
-        neighbors_cols
-        + granularity_cols
+        granularity_cols
         + zernike_cols
         + radial_dist_zernike_cols
         + location_cols
@@ -269,9 +266,6 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     for col in spots_cols:
         cor = np.corrcoef(test_df[col], test_df_no_chunking[col])[0, 1]
         assert cor > 0.6, f"{col}, {cor}"
-    for col in neighbors_cols:
-        cor = np.corrcoef(test_df[col], test_df_no_chunking[col])[0, 1]
-        assert cor > 0.98, f"{col}, {cor}"
 
     # Zernike features depend only on each object's pixels, so chunking must not
     # change them beyond floating-point rounding
@@ -286,45 +280,18 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
             err_msg=col,
         )
 
-    granularity_corr = {
-        "Granularity_1_Channel0": 0.7669707263790531,
-        "Granularity_2_Channel0": 0.708079650504483,
-        "Granularity_3_Channel0": 0.8048565006249228,
-        "Granularity_4_Channel0": 0.8434701570213842,
-        "Granularity_5_Channel0": 0.5569518164810956,
-        "Granularity_6_Channel0": 0.48889248582278166,
-        "Granularity_7_Channel0": 0.03472558653711264,
-        "Granularity_8_Channel0": 0.23599330835038052,
-        "Granularity_9_Channel0": 0.33041665565602335,
-        "Granularity_10_Channel0": 0.228030708229377,
-        "Granularity_11_Channel0": 0.5308047865445564,
-        "Granularity_12_Channel0": 0.25409602163975814,
-        "Granularity_13_Channel0": 0.5432208425225509,
-        "Granularity_14_Channel0": 0.3276047032986317,
-        "Granularity_15_Channel0": 0.06926131908055405,
-        "Granularity_16_Channel0": 0.09961551013469777,
-        "Granularity_1_Channel1": 0.8942633067114775,
-        "Granularity_2_Channel1": 0.8158851194443635,
-        "Granularity_3_Channel1": 0.8503500078389158,
-        "Granularity_4_Channel1": 0.8274929904889553,
-        "Granularity_5_Channel1": 0.7390270404556787,
-        "Granularity_6_Channel1": 0.6278705765850887,
-        "Granularity_7_Channel1": 0.6418237424384042,
-        "Granularity_8_Channel1": 0.4106262972911462,
-        "Granularity_9_Channel1": 0.3894869795966395,
-        "Granularity_10_Channel1": 0.31736093436726237,
-        "Granularity_11_Channel1": 0.2007458854044885,
-        "Granularity_12_Channel1": 0.24193197637221714,
-        "Granularity_13_Channel1": 0.09521042059203466,
-        "Granularity_14_Channel1": 0.10494049116568213,
-        "Granularity_15_Channel1": 0.20891756506225684,
-        "Granularity_16_Channel1": 0.18210779429405513,
-    }
-
+    # Granularity is measured on the whole image, so chunking must not change it
+    # beyond the order of the per-object summation
+    assert len(granularity_cols) > 0
     for col in granularity_cols:
-        cor = np.corrcoef(test_df[col], test_df_no_chunking[col])[0, 1]
-        expected_corr = granularity_corr[col] - 0.0001
-        assert cor >= expected_corr, f"{col}, expected: {expected_corr}, actual {cor}"
+        np.testing.assert_allclose(
+            test_df[col],
+            test_df_no_chunking[col],
+            rtol=1e-9,
+            atol=1e-12,
+            equal_nan=True,
+            err_msg=col,
+        )
 
     pd.testing.assert_frame_equal(
         test_df.drop(drop_cols, axis=1), test_df_no_chunking.drop(drop_cols, axis=1)
@@ -831,3 +798,123 @@ def test_fish_spots(experiment_c_A1_102_cells):
     np.testing.assert_almost_equal(
         results["Spots_Count_FISH"], np.array([0, 0, 0, 0, 10, 1, 0, 0, 0, 0, 1])
     )
+
+
+def _regionprops_objects(label_image: np.ndarray) -> pd.DataFrame:
+    """Expected find_objects output computed with skimage regionprops."""
+    rows = {}
+    for r in regionprops(label_image):
+        rows[r.label] = {
+            "AreaShape_BoundingBoxMinimum_Y": r.bbox[0],
+            "AreaShape_BoundingBoxMaximum_Y": r.bbox[2],
+            "AreaShape_BoundingBoxMinimum_X": r.bbox[1],
+            "AreaShape_BoundingBoxMaximum_X": r.bbox[3],
+            "AreaShape_Center_Y": r.centroid[0],
+            "AreaShape_Center_X": r.centroid[1],
+            "AreaShape_Area": r.area,
+        }
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def _synthetic_labels(dtype) -> np.ndarray:
+    from skimage.segmentation import expand_labels
+
+    rng = np.random.default_rng(0)
+    label_image = np.zeros((300, 340), dtype=dtype)
+    pts = rng.integers(0, 200, (60, 2))
+    seeds = np.zeros_like(label_image)
+    # label ids much larger than the number of objects, in random order
+    seeds[pts[:, 0], pts[:, 1]] = rng.permutation(60) * 1000 + 40_000
+    label_image[:200, :200] = expand_labels(seeds, 8)[:200, :200]
+    label_image[210:290, 20:300] = 7  # spans several chunks in x
+    label_image[64:128, 256:320] = 9  # exactly fills a 64 x 64 chunk
+    # disconnected label: pieces in different chunks, one touching a chunk edge
+    label_image[250:260, 310:320] = 11
+    label_image[230:240, 330:340] = 11
+    # disconnected label: pieces on either side of x=256 (a 64 px chunk edge), neither
+    # touching it
+    label_image[10:20, 250:255] = 13
+    label_image[10:20, 262:270] = 13
+    label_image[295:300, 335:340] = 12  # image corner
+    # rows 200-209 and the area right of x=200 above row 64 are background, so
+    # several chunks contain no objects
+    return label_image
+
+
+@pytest.mark.features
+@pytest.mark.parametrize("dtype", [np.uint16, np.uint32, np.int64])
+@pytest.mark.parametrize("chunks", [(-1, -1), (64, 64), (50, 70), (7, 9)])
+@pytest.mark.parametrize("split_out", [1, 2])
+@pytest.mark.parametrize("max_strip_pixels", [None, 1000])
+def test_find_objects_matches_regionprops(
+    dtype, chunks, split_out, max_strip_pixels, monkeypatch
+):
+    if max_strip_pixels is not None:
+        # measure blocks in strips of a few rows
+        monkeypatch.setattr(
+            "scallops.features.find_objects._MAX_STRIP_PIXELS", max_strip_pixels
+        )
+    label_image = _synthetic_labels(dtype)
+    expected = _regionprops_objects(label_image)
+    result = find_objects(
+        da.from_array(label_image, chunks=chunks), split_out=split_out
+    )
+    assert result.npartitions == split_out
+    result = result.compute()
+    assert result.index.is_unique
+    assert result.index.dtype == label_image.dtype
+    assert list(result.columns) == list(expected.columns)
+    result = result.sort_index()
+    np.testing.assert_array_equal(result.index.values, expected.index.values)
+    for column in expected.columns:
+        np.testing.assert_allclose(
+            result[column].to_numpy(),
+            expected[column].to_numpy(),
+            rtol=1e-12,
+            err_msg=column,
+        )
+    for column in result.columns[result.columns.str.contains("BoundingBox")]:
+        assert result[column].dtype == np.int64, column
+    assert result["AreaShape_Area"].dtype == expected["AreaShape_Area"].dtype
+
+
+@pytest.mark.features
+def test_find_objects_numpy_and_zarr():
+    from scallops.features.find_objects import _agg_objects, _find_objects
+
+    label_image = _synthetic_labels(np.uint32)
+    expected = find_objects(da.from_array(label_image, chunks=64)).compute()
+    expected = expected.sort_index()
+
+    numpy_result = find_objects(label_image)
+    assert isinstance(numpy_result, pd.DataFrame)
+    pd.testing.assert_frame_equal(numpy_result.sort_index(), expected)
+
+    z = zarr.create_array(
+        zarr.storage.MemoryStore(),
+        shape=label_image.shape,
+        chunks=(64, 64),
+        dtype=label_image.dtype,
+    )
+    z[:] = label_image
+    zarr_result = _agg_objects(_find_objects(z)).compute()
+    pd.testing.assert_frame_equal(zarr_result.sort_index(), expected)
+
+
+@pytest.mark.features
+@pytest.mark.parametrize(
+    "shape,chunks",
+    [((128, 128), (-1, -1)), ((128, 128), (64, 64)), ((0, 10), (5, 5)), ((0, 0), 1)],
+)
+def test_find_objects_empty(shape, chunks):
+    label_image = np.zeros(shape, dtype=np.uint32)
+    result = find_objects(da.from_array(label_image, chunks=chunks)).compute()
+    assert len(result) == 0
+    assert result.index.dtype == np.uint32
+    assert list(result.columns) == list(
+        _regionprops_objects(_synthetic_labels(np.uint32)).columns
+    )
+    assert (result.dtypes[result.columns.str.contains("BoundingBox")] == np.int64).all()
+    assert (
+        result.dtypes[~result.columns.str.contains("BoundingBox")] == np.float64
+    ).all()

@@ -84,7 +84,7 @@ def run_pipeline_find_objects(arguments: argparse.Namespace) -> None:
         load_json(arguments.dask_cluster) if arguments.dask_cluster is not None else {}
     )
     if dask_server_url is None and arguments.dask_cluster is None:
-        dask_cluster_parameters = _dask_workers_threads(threads_per_worker=1)
+        dask_cluster_parameters = _dask_workers_threads()
 
     output_dir = arguments.output
     subset = arguments.subset

@@ -1,5 +1,5 @@
 """This module provides functions for finding and aggregating objects and their associated
-properties (such as bounding boxes, centroids, and intensities) from labeled images using Dask.
+properties (bounding boxes, centroids, and areas) from labeled images using Dask.
 
 Authors:
     - The SCALLOPS development team
@@ -12,82 +12,118 @@ import pandas as pd
 import zarr
 from dask import delayed
 from numpy.typing import NDArray
+from scipy import ndimage as ndi
 
 
-def _find_bounding_boxes(
-    label_image: NDArray | zarr.Array,
-    intensity_image: NDArray | zarr.Array | None,
-    sl: tuple[slice, ...],
-    store_label_image: bool = False,
-) -> pd.DataFrame:
-    """Find bounding boxes, centroids, and optionally extract label and intensity images.
-
-    :param label_image: Dask array representing labeled regions.
-    :param intensity_image: Dask array of intensity values corresponding to the label
-        image.
-    :param sl: Slices specifying the bounding box coordinates.
-    :param store_label_image: Boolean flag indicating whether to store the label image.
-    :return: DataFrame with bounding box coordinates, centroids, and (optional)
-        label/intensity data.
-    """
-    if isinstance(label_image, zarr.Array):
-        label_image = label_image[sl]
-    if isinstance(intensity_image, zarr.Array):
-        intensity_image = intensity_image[..., sl]
-    array_location = [s.start for s in sl]
-    unique_vals = np.unique(label_image)
-    unique_vals = unique_vals[unique_vals != 0]
-    result = {}
-    for val in unique_vals:
-        positions = np.where(label_image == val)
-        values = []
-        slices = []
-        for i, pos in enumerate(positions):
-            min_pos = np.min(pos)
-            max_pos = np.max(pos)
-            slices.append(slice(min_pos, max_pos + 1))
-            global_start = min_pos + array_location[i]
-            global_stop = max_pos + array_location[i] + 1
-            values.append(global_start)
-            values.append(global_stop)
-            total = (pos + array_location[i]).sum()
-            values.append(total)
-            values.append(len(pos))
-        bbox = tuple(slices)
-        if store_label_image:
-            image_ = label_image[bbox] == val
-            values.append(image_.reshape(-1))
-        if intensity_image is not None:
-            intensity_image_ = intensity_image[bbox].reshape(-1)
-            values.append(intensity_image_)
-
-        result[val] = values
-    columns = []
+def _bounding_box_columns(ndim: int) -> list[str]:
     dim_names = ["Y", "X"]
-    for i in range(label_image.ndim):
+    columns = []
+    for i in range(ndim):
         dim_name = dim_names[i]
         columns.append(f"AreaShape_BoundingBoxMinimum_{dim_name}")
         columns.append(f"AreaShape_BoundingBoxMaximum_{dim_name}")
-
         columns.append(f"AreaShape_Center_{dim_name}-sum")
-        columns.append(f"AreaShape_Center_{dim_name}-count")
-    if store_label_image:
-        columns.append("label_image")
-    if intensity_image is not None:
-        columns.append("intensity_image")
-    return pd.DataFrame.from_dict(result, orient="index", columns=columns)
+    columns.append("count")
+    return columns
 
 
-def _find_objects(
-    label_image: da.Array | zarr.Array,
-    intensity_image: da.Array | zarr.Array | None,
-    store_label_image: bool,
-):
+# Blocks with more pixels are measured in strips of rows. Measuring needs about 40
+# bytes per labeled pixel, so a strip needs at most about 170 MB.
+_MAX_STRIP_PIXELS = 2**22
+
+# How per-block (or per-strip) rows of the same object are combined.
+_AGGREGATIONS = {
+    "AreaShape_BoundingBoxMinimum_Y": "min",
+    "AreaShape_BoundingBoxMaximum_Y": "max",
+    "AreaShape_BoundingBoxMinimum_X": "min",
+    "AreaShape_BoundingBoxMaximum_X": "max",
+    "AreaShape_Center_Y-sum": "sum",
+    "AreaShape_Center_X-sum": "sum",
+    "count": "sum",
+}
+
+
+def _find_bounding_boxes(
+    label_image: NDArray | zarr.Array, sl: tuple[slice, ...]
+) -> pd.DataFrame:
+    """Find bounding boxes, coordinate sums, and pixel counts of objects in a block.
+
+    Blocks larger than ``_MAX_STRIP_PIXELS`` are measured in strips of rows, which
+    are then combined, to bound memory use.
+
+    :param label_image: Labeled block, or the full Zarr array to read ``sl`` from.
+    :param sl: Slices giving the location of the block in the full image.
+    :return: DataFrame indexed by label with global bounding box coordinates, the sum
+        of each coordinate, and the pixel count.
+    """
+    if isinstance(label_image, zarr.Array):
+        label_image = label_image[sl]
+    label_image = np.asarray(label_image)
+    array_location = np.array([s.start for s in sl], dtype=np.int64)
+    row_pixels = int(np.prod(label_image.shape[1:]))
+    rows_per_strip = max(1, _MAX_STRIP_PIXELS // max(1, row_pixels))
+    if label_image.shape[0] <= rows_per_strip:
+        return _measure_block(label_image, array_location)
+    strips = []
+    for start in range(0, label_image.shape[0], rows_per_strip):
+        location = array_location.copy()
+        location[0] += start
+        strips.append(
+            _measure_block(label_image[start : start + rows_per_strip], location)
+        )
+    df = pd.concat(strips)
+    aggregations = {c: _AGGREGATIONS[c] for c in df.columns}
+    return df.groupby(level=0, sort=True).agg(aggregations)
+
+
+def _measure_block(label_image: NDArray, array_location: NDArray) -> pd.DataFrame:
+    """Measure all objects in a block in a few vectorized passes.
+
+    Labels are relabeled to ``1..n`` within the block, bounding boxes come from
+    :func:`scipy.ndimage.find_objects`, and coordinate sums and pixel counts from
+    :func:`numpy.bincount`.
+
+    :param label_image: Labeled block.
+    :param array_location: Location of the block's first pixel in the full image.
+    :return: See :func:`_find_bounding_boxes`.
+    """
+    columns = _bounding_box_columns(label_image.ndim)
+
+    flat = label_image.ravel()
+    idx = np.flatnonzero(flat)
+    # sort=True keeps labels in ascending order
+    codes, labels = pd.factorize(flat[idx], sort=True)
+    n = len(labels)
+    compact = np.zeros(label_image.shape, dtype=np.min_scalar_type(n))
+    compact.ravel()[idx] = codes + 1
+    # ndi.find_objects fails on zero-size arrays
+    bboxes = ndi.find_objects(compact) if compact.size > 0 else []
+    bbox_array = np.array(
+        [[(s.start, s.stop) for s in bbox] for bbox in bboxes], dtype=np.int64
+    ).reshape(n, label_image.ndim, 2)
+    bbox_array += array_location[np.newaxis, :, np.newaxis]
+    count = np.bincount(codes, minlength=n)
+    positions = np.unravel_index(idx, label_image.shape)
+
+    data: dict[str, NDArray] = {}
+    for i, pos in enumerate(positions):
+        min_col, max_col, sum_col = columns[3 * i : 3 * i + 3]
+        data[min_col] = bbox_array[:, i, 0]
+        data[max_col] = bbox_array[:, i, 1]
+        # bincount sums local coordinates as floats; they are integers far below 2**53,
+        # so the sum is exact
+        data[sum_col] = (
+            np.bincount(codes, weights=pos, minlength=n).astype(np.int64)
+            + array_location[i] * count
+        )
+    data["count"] = count
+    return pd.DataFrame(data, index=labels, columns=columns)
+
+
+def _find_objects(label_image: da.Array | zarr.Array):
     """Identify objects in the labeled image and compute their properties.
 
-    :param label_image: Dask array of labeled regions.
-    :param intensity_image: Dask array of intensity values.
-    :param store_label_image: Boolean flag to store label images.
+    :param label_image: Dask or Zarr array of labeled regions.
     :return: Grouped DataFrame of object properties.
     """
 
@@ -95,34 +131,9 @@ def _find_objects(
         label_image.ndim == 2
     )  # TODO only tested for 2 dimensions but should work with n dims
 
-    if intensity_image is not None:  # y,x,c
-        assert intensity_image.shape[:-1] == label_image.shape, (
-            f"{intensity_image.shape} != {label_image.shape}"
-        )
-        if isinstance(intensity_image, da.Array):  # match chunking
-            intensity_image = intensity_image.rechunk(
-                intensity_image.chunksize[:-1] + (-1,)
-            )
-            label_image = label_image.rechunk(intensity_image.chunksize[:-1])
-            assert intensity_image.chunksize[:-1] == label_image.chunksize
-
-    meta = {
-        "AreaShape_BoundingBoxMinimum_Y": [1],
-        "AreaShape_BoundingBoxMinimum_X": [1],
-        "AreaShape_BoundingBoxMaximum_Y": [1],
-        "AreaShape_BoundingBoxMaximum_X": [1],
-        "AreaShape_Center_Y-sum": [1.0],
-        "AreaShape_Center_Y-count": [1],
-        "AreaShape_Center_X-sum": [1.0],
-        "AreaShape_Center_X-count": [1],
-    }
-    if store_label_image:
-        meta["label_image"] = [np.zeros(1)]
-    if intensity_image is not None:
-        meta["intensity_image"] = [np.zeros(1)]
-
+    meta_data = {c: [1] for c in _bounding_box_columns(label_image.ndim)}
     meta = dd.utils.make_meta(
-        pd.DataFrame(meta, index=np.zeros(1, dtype=label_image.dtype))
+        pd.DataFrame(meta_data, index=np.zeros(1, dtype=label_image.dtype))
     )
     is_dask_array = isinstance(label_image, da.Array)
     if not is_dask_array:
@@ -132,56 +143,40 @@ def _find_objects(
     slices = da.core.slices_from_chunks(
         label_image.chunks if is_dask_array else da.from_zarr(label_image).chunks
     )
-    results = []
     _find_bounding_boxes_delayed = delayed(_find_bounding_boxes)
-    for sl in slices:
-        if is_dask_array:
-            label_block = label_image[sl]
-            image_block = (
-                intensity_image[..., sl] if intensity_image is not None else None
+    if is_dask_array:
+        # to_delayed avoids a getitem layer per block; blocks and slices are both in
+        # C order
+        results = [
+            _find_bounding_boxes_delayed(label_block, sl)
+            for label_block, sl in zip(
+                label_image.to_delayed().ravel(), slices, strict=True
             )
-
-        results.append(
-            _find_bounding_boxes_delayed(
-                label_block if is_dask_array else label_image,
-                image_block if is_dask_array else intensity_image,
-                sl,
-                store_label_image,
-            )
-        )
+        ]
+    else:
+        results = [_find_bounding_boxes_delayed(label_image, sl) for sl in slices]
     df = dd.from_delayed(results, meta=meta, verify_meta=False)
     grouped = df.groupby(df.index, group_keys=False, sort=False, dropna=False)
     return grouped
 
 
-def _agg_objects(grouped) -> dd.DataFrame:
+def _agg_objects(grouped, split_out: int = 1) -> dd.DataFrame:
     """Aggregate object properties into a summary DataFrame.
 
     :param grouped: Grouped DataFrame of object properties.
+    :param split_out: Number of output partitions of the aggregation.
     :return: Aggregated DataFrame with bounding boxes, centroids, and areas.
     """
-    objects_df = grouped.agg(
-        {
-            "AreaShape_BoundingBoxMinimum_Y": "min",
-            "AreaShape_BoundingBoxMaximum_Y": "max",
-            "AreaShape_BoundingBoxMinimum_X": "min",
-            "AreaShape_BoundingBoxMaximum_X": "max",
-            "AreaShape_Center_Y-sum": "sum",
-            "AreaShape_Center_Y-count": "sum",
-            "AreaShape_Center_X-sum": "sum",
-            "AreaShape_Center_X-count": "sum",
-        }
-    )
+    objects_df = grouped.agg(_AGGREGATIONS, split_out=split_out)
 
     objects_df["AreaShape_Center_Y"] = (
-        objects_df["AreaShape_Center_Y-sum"] / objects_df["AreaShape_Center_Y-count"]
+        objects_df["AreaShape_Center_Y-sum"] / objects_df["count"]
     )
     objects_df["AreaShape_Center_X"] = (
-        objects_df["AreaShape_Center_X-sum"] / objects_df["AreaShape_Center_X-count"]
+        objects_df["AreaShape_Center_X-sum"] / objects_df["count"]
     )
-    objects_df["AreaShape_Area"] = (
-        objects_df["AreaShape_Center_Y-count"] + objects_df["AreaShape_Center_X-count"]
-    ) / 2
+    # float64, as skimage.measure.regionprops area
+    objects_df["AreaShape_Area"] = objects_df["count"].astype(np.float64)
     for f in [
         "AreaShape_BoundingBoxMinimum_Y",
         "AreaShape_BoundingBoxMinimum_X",
@@ -190,22 +185,22 @@ def _agg_objects(grouped) -> dd.DataFrame:
     ]:
         objects_df[f] = objects_df[f].astype(int)
     objects_df = objects_df.drop(
-        columns=[
-            "AreaShape_Center_Y-sum",
-            "AreaShape_Center_Y-count",
-            "AreaShape_Center_X-sum",
-            "AreaShape_Center_X-count",
-        ],
+        columns=["AreaShape_Center_Y-sum", "AreaShape_Center_X-sum", "count"],
         axis=1,
     )
     objects_df.index.name = "label"
     return objects_df
 
 
-def find_objects(label_image: da.Array | NDArray) -> dd.DataFrame | pd.DataFrame:
+def find_objects(
+    label_image: da.Array | NDArray, split_out: int = 1
+) -> dd.DataFrame | pd.DataFrame:
     """Find objects in a labeled array.
 
     :param label_image: Image labels noted by integers.
+    :param split_out: Number of partitions of the returned Dask data frame. The
+        default of 1 collects all objects in one partition; increase it for label counts
+        too large for one worker.
     :return: Objects data frame containing bounding box, centroid, and area for
         each label. A pandas data frame if `label_image` is a NumPy array, otherwise a
         Dask data frame.
@@ -214,6 +209,6 @@ def find_objects(label_image: da.Array | NDArray) -> dd.DataFrame | pd.DataFrame
     if isinstance(label_image, np.ndarray):
         label_image = da.from_array(label_image)
         is_numpy = True
-    grouped = _find_objects(label_image, None, False)
-    result = _agg_objects(grouped)
+    grouped = _find_objects(label_image)
+    result = _agg_objects(grouped, split_out=split_out)
     return result if not is_numpy else result.compute()
