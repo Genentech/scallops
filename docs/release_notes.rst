@@ -6,6 +6,35 @@ Release Notes
     * ``fixed_effects_meta_analysis_mannwhitneyu`` centers each Mann-Whitney U on its null
       mean before combining studies, and keeps studies where U is 0. P-values from this
       function change.
+    * ``scallops registration elastix`` can align on several channels at once:
+      ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
+      ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted
+      (``--channel-weights``) and each channel can be scaled to a common range first
+      (``--equalize-channels``). The same options are available in ``itk_align_to_reference_time``
+      (``channel_combine``, ``channel_weights``, ``equalize_channels``). With in situ sequencing
+      cycles that have no DAPI, aligning on the four base channels is a way to register the cycles
+      without a nuclear channel.
+    * The ``granularity`` feature is now measured on the whole``, as CellProfiler does, instead
+      of on each batch of objects, so its values change: the subsampling, background and
+      reconstruction depend on the whole image.
+    * ``scallops find-objects is faster on large label images.
+    * The ``neighbors`` feature is also measured on the whole image, so its values equal cp-measure's on the whole
+      image, whatever the chunks (before, each batch of objects was measured on a crop padded by 100 pixels).
+    * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as
+      ``intensity`` does, so its values can change for objects whose bounding box reaches
+      the edge of their batch's crop.
+
+* v1.0.3, November 20, 2026
+    * When registering timepoints of the moving image to each other (no fixed image),
+      labels are matched to their timepoint by name (``{image_key}-{t}-...``) and each is
+      transformed to the reference timepoint. Labels at the reference timepoint or that
+      match no timepoint are skipped with a warning.
+    * The WDL ``intersects_boundary`` task uses ``intersects-boundary_*``, adding one
+      column per non-reference phenotype round instead of only the first.
+    * Add a ``costes`` option to the ``colocalization`` feature to skip the slow Costes
+      features.
+    * Fix runaway memory use when writing an image whose metadata lists several source
+      zarr groups.
 
 * v1.0.2, November 9, 2026
     * The ``norm-features`` and ``rank-features`` commands are replaced by the new ``pert-map``
