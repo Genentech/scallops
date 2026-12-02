@@ -1,5 +1,6 @@
 import logging
 
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -16,6 +17,7 @@ from cp_measure.multimask.measureobjectneighbors import (
     measureobjectneighbors,
 )
 
+import scallops.features.dask_neighbors as dn
 from scallops.features.cp_measure_wrapper import (
     cp_size_shape,
     cp_texture,
@@ -23,6 +25,7 @@ from scallops.features.cp_measure_wrapper import (
 from scallops.features.dask_neighbors import (
     _halos_from_boxes,
     _nearest_labels,
+    _other_label_distance,
     dask_neighbors,
 )
 from scallops.features.find_objects import find_objects
@@ -174,6 +177,43 @@ def test_neighbors_synthetic(method, distance, dtype, max_label):
 
 @pytest.mark.features
 @pytest.mark.parametrize("method,distance", _NEIGHBOR_METHODS)
+def test_neighbors_many_tied_centers(method, distance):
+    """More centers than the k-d tree's candidates are equally near an object: the
+    second closest is the lowest label, as in cp-measure, not one of the candidates
+    the tree happened to return."""
+    # 12 centers exactly 20 pixels from (30, 30), and one at (30, 30)
+    offsets = [(0, 0)] + [
+        (a * sa, b * sb)
+        for a, b in [(12, 16), (16, 12)]
+        for sa in (1, -1)
+        for sb in (1, -1)
+    ]
+    offsets += [(20, 0), (-20, 0), (0, 20), (0, -20)]
+    # the center object is the 9th smallest label: cKDTree's 8 nearest (itself and
+    # 7 of the 12 tied) then leave out the smallest label
+    ranks = np.argsort(np.random.default_rng(1).permutation(len(offsets)))
+    assert ranks[0] == 8
+    image = np.zeros((61, 61), dtype=np.int32)
+    for (dy, dx), rank in zip(offsets, ranks):
+        image[29 + dy : 32 + dy, 29 + dx : 32 + dx] = (rank + 1) * 10
+    expected = _cp_neighbors(image, method, distance)
+    second = expected.filter(like="SecondClosestObjectNumber").iloc[:, 0]
+    assert second[90] == 10
+    # the center object's third nearest are tied too: cp-measure's angle picks any
+    angle = expected.filter(like="AngleBetweenNeighbors").columns[0]
+    expected.loc[90, angle] = np.nan
+    for chunks in [(-1, -1), (25, 30)]:
+        df = dask_neighbors(
+            da.from_array(image, chunks=chunks),
+            distance_method=method,
+            distance=distance,
+        ).compute()
+        df.loc[90, angle] = np.nan
+        pd.testing.assert_frame_equal(df, expected, check_exact=True, obj=f"{chunks}")
+
+
+@pytest.mark.features
+@pytest.mark.parametrize("method,distance", _NEIGHBOR_METHODS)
 @pytest.mark.parametrize("max_halo", [0, 1024])
 def test_neighbors_two_objects(method, distance, max_halo):
     # cp-measure has no second closest object or angle with two objects
@@ -293,7 +333,7 @@ def test_neighbors_label_features(
             features=["neighbors_within_4", "neighbors", "intensity_0"],
             normalize=False,
         )
-    # the halos come from objects_df's bounding boxes
+    # the halos come from the objects' bounding boxes
     assert "need a larger halo" not in caplog.text
     assert isinstance(df, pd.DataFrame) == numpy_input
     if not numpy_input:
@@ -317,6 +357,70 @@ def test_neighbors_label_features(
     pd.testing.assert_frame_equal(
         df.sort_index(),
         _feature_names(_cp_neighbors(label_image, D_ADJACENT, 5), D_ADJACENT, 5),
+        check_exact=True,
+        check_names=False,
+    )
+
+
+@pytest.mark.features
+def test_neighbors_label_features_filtered(experiment_c_A1_102_cells, monkeypatch):
+    # a filtered objects_df gives rows for its objects only, but the halos are sized
+    # from every object in the image: boxes of a few objects give large halos
+    label_image = experiment_c_A1_102_cells.squeeze().data
+    objects_df = find_objects(label_image)
+    n_boxes = []
+    halos_from_boxes = dn._halos_from_boxes
+
+    def record(cores, shape, bounding_boxes, *args, **kwargs):
+        n_boxes.append(len(bounding_boxes))
+        return halos_from_boxes(cores, shape, bounding_boxes, *args, **kwargs)
+
+    monkeypatch.setattr(dn, "_halos_from_boxes", record)
+    subset = objects_df.iloc[::10]
+    df = label_features(
+        objects_df=subset,
+        label_image=da.from_array(label_image, chunks=(100, 100)),
+        intensity_image=None,
+        features=["neighbors"],
+    ).compute()
+    assert n_boxes == [len(objects_df)]
+    expected = _feature_names(_cp_neighbors(label_image, D_EXPAND, 5), D_EXPAND, 5)
+    pd.testing.assert_frame_equal(
+        df.sort_index(),
+        expected.loc[subset.index.sort_values()],
+        check_exact=True,
+        check_names=False,
+    )
+
+
+@pytest.mark.features
+def test_neighbors_label_features_all_bounding_boxes(
+    experiment_c_A1_102_cells, monkeypatch
+):
+    # boxes of every object, given with all_bounding_boxes, are used for the halos
+    # (no pass over the label image to compute them) even if objects_df is filtered
+    label_image = experiment_c_A1_102_cells.squeeze().data
+    objects_df = find_objects(label_image)
+    columns = [
+        f"AreaShape_BoundingBox{m}_{d}" for m in ("Minimum", "Maximum") for d in "YX"
+    ]
+
+    def fail(*args, **kwargs):
+        raise AssertionError("bounding boxes computed from the label image")
+
+    monkeypatch.setattr(dn, "_bounding_boxes", fail)
+    subset = objects_df.iloc[::10]
+    df = label_features(
+        objects_df=subset,
+        label_image=da.from_array(label_image, chunks=(100, 100)),
+        intensity_image=None,
+        features=["neighbors"],
+        all_bounding_boxes=objects_df[columns].to_numpy(),
+    ).compute()
+    expected = _feature_names(_cp_neighbors(label_image, D_EXPAND, 5), D_EXPAND, 5)
+    pd.testing.assert_frame_equal(
+        df.sort_index(),
+        expected.loc[subset.index.sort_values()],
         check_exact=True,
         check_names=False,
     )
@@ -491,3 +595,169 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
             atol=1e-12,
             err_msg=key,
         )
+
+
+@pytest.mark.features
+@pytest.mark.parametrize("size", [53, 56, 59])
+def test_neighbors_far_window_spans_axes_not_corners(size, caplog):
+    # a halo too small for the boxes gives windows that span every axis but not the
+    # far corner, where the dropped boundary pixels are nearer: the check must still
+    # catch it
+    label_image = np.zeros((200, 200), dtype=np.int32)
+    label_image[190:200, 190:200] = 1
+    label_image[190:200, 170:180] = 2
+    with caplog.at_level(logging.INFO, logger="scallops"):
+        df = dask_neighbors(
+            da.from_array(label_image, chunks=50),
+            bounding_boxes=np.array([[0, 0, size, size]]),
+            max_halo=0,
+        ).compute()
+    assert "need a larger halo" in caplog.text
+    pd.testing.assert_frame_equal(
+        df, _cp_neighbors(label_image, D_EXPAND, 5), check_exact=True
+    )
+
+
+@pytest.mark.features
+def test_neighbors_far_blocks_share_chunk_reads(monkeypatch):
+    # every far block reads the boundary pixels of the chunks within its halo: each
+    # chunk is read once per round, not once per far block
+    calls = []
+    boundary_points = dn._boundary_points
+
+    def record(block, origin, own):
+        calls.append(origin)
+        return boundary_points(block, origin, own)
+
+    monkeypatch.setattr(dn, "_boundary_points", record)
+    label_image = _synthetic_labels()
+    image = da.from_array(label_image, chunks=(23, 41))
+    with dask.config.set(scheduler="threads"):  # calls are recorded in this process
+        df = dask_neighbors(image, max_halo=0).compute()
+    pd.testing.assert_frame_equal(
+        df, _cp_neighbors(label_image, D_EXPAND, 5), check_exact=True
+    )
+    assert 0 < len(calls) <= image.npartitions
+    assert len(set(calls)) == len(calls)
+
+
+@pytest.mark.features
+def test_other_label_distance_batches():
+    # batching the queries gives the same distances and labels
+    rng = np.random.default_rng(1)
+    points = rng.integers(0, 500, (3000, 2))
+    values = np.where(points[:, 0] < 450, 1, 2 + (points[:, 1] > 250))
+    queries = rng.uniform(0, 500, (2000, 2))
+    tree = dn.cKDTree(points)
+    expected = _other_label_distance(tree, values, queries)
+    for max_elements in [1, 100, 5000]:
+        got = _other_label_distance(tree, values, queries, max_elements=max_elements)
+        for e, g in zip(expected, got):
+            np.testing.assert_array_equal(e, g)
+
+
+@pytest.mark.features
+def test_nearest_labels_ties_wide_image():
+    # equally near points in one column: the smallest row wins, even where the
+    # column is too large for a float key (>= 2**21) to keep the row exactly
+    col = 2**30
+    query = np.array([[2, col]])
+    for points in [
+        np.array([[3, col], [1, col]]),
+        np.array([[1, col], [3, col]]),
+    ]:
+        values = np.where(points[:, 0] == 1, 5, 9)
+        labels, d2 = _nearest_labels(query, points, values)
+        assert labels.tolist() == [5] and d2.tolist() == [1]
+
+
+@pytest.mark.features
+@pytest.mark.parametrize("method,distance", _NEIGHBOR_METHODS)
+def test_neighbors_distributed(client, method, distance):
+    # block results stay on the workers; only per-object rows come back
+    label_image = _synthetic_labels()
+    for max_halo in [0, 1024]:
+        df = dask_neighbors(
+            da.from_array(label_image, chunks=(37, 61)),
+            distance_method=method,
+            distance=distance,
+            max_halo=max_halo,
+        ).compute()
+        pd.testing.assert_frame_equal(
+            df, _cp_neighbors(label_image, method, distance), check_exact=True
+        )
+
+
+def _random_labels(rng: np.random.Generator) -> np.ndarray:
+    """Disks, rectangles and speckled objects of random labels, clustered so that
+    parts of the image are far from every object."""
+    shape = tuple(int(s) for s in rng.integers(20, 260, 2))
+    image = np.zeros(shape, np.int32)
+    yy, xx = np.ogrid[: shape[0], : shape[1]]
+    values = rng.choice(10**5, rng.integers(2, 80), replace=False) + 1
+    cy, cx = rng.uniform(0, shape[0]), rng.uniform(0, shape[1])
+    spread = rng.uniform(0.1, 1.0)
+    for value in values:
+        y = int(np.clip(rng.normal(cy, spread * shape[0]), 0, shape[0] - 1))
+        x = int(np.clip(rng.normal(cx, spread * shape[1]), 0, shape[1] - 1))
+        kind = rng.integers(3)
+        r = rng.integers(1, 12)
+        if kind == 0:
+            image[(yy - y) ** 2 + (xx - x) ** 2 <= r * r] = value
+        elif kind == 1:
+            image[y : y + r, x : x + rng.integers(1, 15)] = value
+        else:
+            m = rng.random((min(r, shape[0] - y), min(r, shape[1] - x))) < 0.3
+            image[y : y + m.shape[0], x : x + m.shape[1]][m] = value
+    return image
+
+
+@pytest.mark.features
+@pytest.mark.parametrize("seed", [4, 6])
+def test_neighbors_random(seed):
+    # random images, chunks, methods and max_halo; these seeds have no exactly equal
+    # center distances (whose order cp-measure leaves to np.argpartition)
+    rng = np.random.default_rng(seed)
+    for case in range(50):
+        label_image = _random_labels(rng)
+        if len(np.unique(label_image)) < 3:
+            continue
+        method, distance = _NEIGHBOR_METHODS[rng.integers(len(_NEIGHBOR_METHODS))]
+        chunks = tuple(int(rng.integers(5, s + 1)) for s in label_image.shape)
+        max_halo = int(rng.choice([0, 4, 1024]))
+        with dask.config.set(scheduler="threads"):
+            df = dask_neighbors(
+                da.from_array(label_image, chunks=chunks),
+                method,
+                distance,
+                max_halo=max_halo,
+            ).compute()
+        pd.testing.assert_frame_equal(
+            df,
+            _cp_neighbors(label_image, method, distance),
+            check_exact=True,
+            obj=f"case {case}: {chunks}, {method}, {distance}, {max_halo}",
+        )
+
+
+@pytest.mark.features
+@pytest.mark.parametrize("method,distance", _NEIGHBOR_METHODS)
+@pytest.mark.parametrize("max_halo", [0, 1024])
+def test_neighbors_empty_chunks(method, distance, max_halo):
+    # zero-size chunks, as slicing or rechunking can give
+    label_image = _synthetic_labels()
+    chunks = ((0, 100, 0, 140), (150, 0, 150))
+    df = dask_neighbors(
+        da.from_array(label_image, chunks=chunks),
+        distance_method=method,
+        distance=distance,
+        max_halo=max_halo,
+    ).compute()
+    pd.testing.assert_frame_equal(
+        df, _cp_neighbors(label_image, method, distance), check_exact=True
+    )
+    # an image with no pixels has no objects
+    empty = dask_neighbors(
+        da.zeros((0, 10), dtype=np.int32, chunks=5), distance_method=method
+    ).compute()
+    assert len(empty) == 0

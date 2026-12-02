@@ -59,8 +59,10 @@ def neighbors(
         ``adjacent`` (touching) or ``within`` (within `distance` pixels).
     :param distance: Neighbor distance in pixels, used with ``within``.
     :param label_image: Label image.
-    :param labels: Objects to return rows for.
-    :param bounding_boxes: The objects' bounding boxes, to size each block's halo.
+    :param labels: Objects to return rows for. Every object in `label_image` still
+        counts as a neighbor.
+    :param bounding_boxes: Bounding boxes of every object in `label_image`, to size
+        each block's halo with ``expand`` (computed from `label_image` if not given).
     :return: Dask DataFrame indexed by label, with columns
         ``Neighbors_{measurement}_{method}``, where method is ``Expanded``,
         ``Adjacent`` or ``Within_{distance}`` (for example

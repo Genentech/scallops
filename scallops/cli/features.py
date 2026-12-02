@@ -16,6 +16,7 @@ from itertools import zip_longest
 import dask.array
 import dask.array as da
 import fsspec
+import numpy as np
 import pandas as pd
 import xarray as xr
 import zarr
@@ -251,6 +252,15 @@ def single_feature(
         label_image = da.from_zarr(zarr_labels)
         label_prefix = _label_name_to_prefix[label_name]
         merged_df = None
+        # boxes of every object in label_image, for neighbors' halos: known only when
+        # find_objects runs here (an objects or merged file may be filtered)
+        all_bounding_boxes = None
+        bounding_box_columns = [
+            f"{label_prefix}_AreaShape_BoundingBoxMinimum_Y",
+            f"{label_prefix}_AreaShape_BoundingBoxMinimum_X",
+            f"{label_prefix}_AreaShape_BoundingBoxMaximum_Y",
+            f"{label_prefix}_AreaShape_BoundingBoxMaximum_X",
+        ]
         if objects_dir is not None:
             assert objects_dir_sep is not None
             merged_df = _read_merged_or_objects(
@@ -280,6 +290,7 @@ def single_feature(
                 else None,
             )
             merged_df = pd.read_parquet(objects_path)
+            all_bounding_boxes = merged_df[bounding_box_columns].to_numpy(np.int64)
 
         features = normalize_features(features)
         # strip nuclei_, etc. from features_plot
@@ -345,12 +356,6 @@ def single_feature(
             f"{prefix}{n_labels:,} {pluralize('label', n_labels)}. "
             f"Area: {merged_df[area_column].min():,.0f} to {merged_df[area_column].max():,.0f}."
         )
-        bounding_box_columns = [
-            f"{label_prefix}_AreaShape_BoundingBoxMinimum_Y",
-            f"{label_prefix}_AreaShape_BoundingBoxMinimum_X",
-            f"{label_prefix}_AreaShape_BoundingBoxMaximum_Y",
-            f"{label_prefix}_AreaShape_BoundingBoxMaximum_X",
-        ]
         for c in bounding_box_columns:
             merged_df[c] = merged_df[c].astype(int)
         nuclei_labels = None
@@ -372,14 +377,10 @@ def single_feature(
             intensity_image=image.data,
             features=features,
             normalize=normalize,
-            bounding_box_columns=[
-                f"{label_prefix}_AreaShape_BoundingBoxMinimum_Y",
-                f"{label_prefix}_AreaShape_BoundingBoxMinimum_X",
-                f"{label_prefix}_AreaShape_BoundingBoxMaximum_Y",
-                f"{label_prefix}_AreaShape_BoundingBoxMaximum_X",
-            ],
+            bounding_box_columns=bounding_box_columns,
             channel_names=channel_names,
             nuclei_label_image=nuclei_labels,
+            all_bounding_boxes=all_bounding_boxes,
         )
         # df will be None if only area and coordinates requested
 

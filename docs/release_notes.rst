@@ -11,22 +11,14 @@ Release Notes
       (``channel_combine``, ``channel_weights``, ``equalize_channels``). With in situ sequencing
       cycles that have no DAPI, aligning on the four base channels is a way to register the cycles
       without a nuclear channel.
-    * The ``granularity`` feature (``label_features`` and ``scallops features``) is now measured
-      on the whole image with ``dask_get_granularity``, as CellProfiler does, instead of on
-      each batch of objects, so its values change: the subsampling, background and
+    * The ``granularity`` feature is now measured on the whole``, as CellProfiler does, instead
+      of on each batch of objects, so its values change: the subsampling, background and
       reconstruction depend on the whole image.
-    * The ``neighbors`` feature is also measured on the whole image, with the new
-      ``dask_neighbors``, so its values equal cp-measure's on the whole image, whatever the
-      chunks (before, each batch of objects was measured on a crop padded by 100 pixels).
-      The method and distance can be set in the feature name, for example
-      ``neighbors_within_10`` or ``neighbors_adjacent``. With the default ``expand`` method,
-      each block's margin for expanding the labels is sized from the objects' bounding boxes,
-      so no block has to be recomputed with a larger one, and blocks far from every object
-      (such as the empty corners of a well) find their nearest objects with a k-d tree
-      instead of a distance transform of a large window, so their memory stays bounded. The ``within`` columns are now named
-      ``Neighbors_{measurement}_Within_{distance}`` (for example
-      ``Neighbors_NumberOfNeighbors_Within_10``, which was ``Neighbors_NumberOfNeighbors_10``);
-      the ``Expanded`` and ``Adjacent`` names are unchanged.
+    * The ``neighbors`` feature is also measured on the whole image, so its values equal cp-measure's on the whole
+      image, whatever the chunks (before, each batch of objects was measured on a crop padded by 100 pixels).
+    * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as
+      ``intensity`` does, so its values can change for objects whose bounding box reaches
+      the edge of their batch's crop.
 
 * v1.0.3, November 20, 2026
     * When registering timepoints of the moving image to each other (no fixed image),

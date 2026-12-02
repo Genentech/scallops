@@ -27,17 +27,7 @@ from cp_measure.core.measureobjectsizeshape import (
     get_zernike,
 )
 from cp_measure.core.measuretexture import get_texture
-from cp_measure.multimask.measureobjectneighbors import D_EXPAND, measureobjectneighbors
 from numpy.typing import NDArray
-
-
-def cp_neighbors(
-    label_image: NDArray,
-    distance: int = 5,
-    distance_method: str = D_EXPAND,
-    **kwargs,
-) -> dict[str, Any]:
-    return measureobjectneighbors(label_image, label_image, distance_method, distance)
 
 
 def cp_granularity(

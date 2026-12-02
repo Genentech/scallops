@@ -17,22 +17,26 @@ each pixel or on per-object sums only:
    recomputed with twice the halo. Blocks far from every object (halo above
    ``max_halo``) instead find each pixel's nearest foreground pixel with a k-d tree on
    the objects' boundary pixels within the halo, filling tiles that are certain to be
-   nearest to one object at once, so their memory does not grow with the halo. Among
-   equally near pixels, both choose as ``distance_transform_edt`` does (the smallest
-   column, then the smallest row).
+   nearest to one object at once, so their memory grows with the block and those
+   boundary pixels, not with the halo's area. Among equally near pixels, both choose
+   as ``distance_transform_edt`` does in the tests (the smallest column, then the
+   smallest row).
 2. Object centers (sums of pixel coordinates, which are exact integers) and perimeters
    (``outline`` pixels) are per-object sums of per-block sums.
 3. ``NumberOfNeighbors``: object ``k`` has neighbor ``j`` if a pixel of ``k`` (expanded
-   for ``Expand``) is within the disk of radius ``distance`` of a pixel of ``j``
-   (original labels). Each block emits the ``(k, j)`` pairs of its own pixels, and the
-   pairs are deduplicated. ``PercentTouching`` counts the outline pixels of ``k`` that
-   are within ``distance + 0.5`` of a pixel of another object. cp-measure crops each
+   for ``Expand``) is within the disk of radius ``d`` of a pixel of ``j`` (original
+   labels), where ``d`` is ``distance`` for ``Within`` and 1 for ``Expand`` and
+   ``Adjacent``. Each block emits the ``(k, j)`` pairs of its own pixels, and the pairs
+   are deduplicated on the workers (a hash shuffle). ``PercentTouching`` counts the
+   outline pixels of ``k`` that are within ``d + 0.5`` of a pixel of another object. cp-measure crops each
    object to its bounding box +/- ``distance``, which never cuts these disks, so the
    per-pixel tests give the same values.
 4. The closest objects and the angle between them depend only on the centers, so they
    are found with a k-d tree on the client, keeping cp-measure's choices (its
    ``FirstClosestObjectNumber`` is the nearest center including the object's own, and
-   its distances use the second and third nearest).
+   its distances use the second and third nearest). Only the per-object sums come
+   back to the client. cp-measure's choice between exactly equally far centers for
+   the angle is not reproduced (see :func:`dask_neighbors`).
 """
 
 import logging
@@ -255,11 +259,10 @@ def _boundary_points(
     block: NDArray,
     origin: tuple[int, int],
     own: tuple[slice, slice],
-    region: tuple[slice, slice],
-    halo: int,
 ) -> tuple[NDArray, NDArray]:
     """The foreground pixels of ``own`` (block coordinates) with a background
-    4-neighbor, within ``halo`` of ``region`` (global coordinates).
+    4-neighbor. Computed once per chunk and shared by every far block that needs it;
+    each block keeps those within its halo (:func:`_far_block`).
 
     The nearest foreground pixel to a background pixel always has one: stepping from
     it towards the background pixel reaches a nearer pixel, which is background.
@@ -276,8 +279,7 @@ def _boundary_points(
     values = block[own][ys, xs]
     ys = ys + own[0].start + origin[0]
     xs = xs + own[1].start + origin[1]
-    keep = _rect_distance2(ys, xs, region) <= halo * halo
-    return np.stack([ys[keep], xs[keep]], axis=1), values[keep]
+    return np.stack([ys, xs], axis=1).astype(np.int64), values
 
 
 def _nearest_labels(
@@ -301,8 +303,11 @@ def _nearest_labels(
         # cKDTree orders by exact squared distances (integers), so column 0 is nearest
         best = d2[:, 0]
         tied = d2 == best[:, None]
+        # exact in int64 (a float key loses the row once the column is >= 2**21)
         key = np.where(
-            tied, points[idx, 1].astype(np.int64) * (1 << 32) + points[idx, 0], np.inf
+            tied,
+            points[idx, 1].astype(np.int64) * (1 << 32) + points[idx, 0],
+            np.iinfo(np.int64).max,
         )
         choice = idx[np.arange(len(q)), np.argmin(key, axis=1)]
         if k < len(points):
@@ -318,12 +323,18 @@ def _nearest_labels(
 
 
 def _other_label_distance(
-    tree: cKDTree, values: NDArray, queries: NDArray, max_k: int = 4096
+    tree: cKDTree,
+    values: NDArray,
+    queries: NDArray,
+    max_k: int = 4096,
+    max_elements: int = 1 << 22,
 ) -> tuple[NDArray, NDArray, NDArray]:
     """Distance to and label of each query's nearest point, and a lower bound on the
     distance to the nearest point with another label (exact if one is among the
     nearest ``max_k`` points). An object has many boundary points, so the nearest few
-    are often all its own: ``k`` grows until another label is found."""
+    are often all its own: ``k`` grows until another label is found. Queries are made
+    in batches of at most ``max_elements`` neighbors, so memory does not grow with the
+    number of queries."""
     n_points = tree.n
     nearest_d = np.empty(len(queries))
     nearest_label = np.empty(len(queries), dtype=values.dtype)
@@ -332,24 +343,28 @@ def _other_label_distance(
     k = min(16, n_points)
     first = True
     while len(pending) > 0:
-        dist, idx = tree.query(queries[pending], k=k)
-        dist, idx = dist.reshape(len(pending), k), idx.reshape(len(pending), k)
-        lab = values[idx]
-        if first:
-            nearest_d[pending] = dist[:, 0]
-            nearest_label[pending] = lab[:, 0]
-            first = False
-        other = lab != nearest_label[pending, None]
-        found = other.any(axis=1)
-        other_d[pending[found]] = dist[found, np.argmax(other[found], axis=1)]
-        rest = ~found
-        if k == n_points:  # a single label
-            other_d[pending[rest]] = np.inf
-            break
-        if k >= max_k:  # every other label is at least this far
-            other_d[pending[rest]] = dist[rest, -1]
-            break
-        pending = pending[rest]
+        batch = max(1, max_elements // k)
+        still = []
+        for a in range(0, len(pending), batch):
+            sub = pending[a : a + batch]
+            dist, idx = tree.query(queries[sub], k=k)
+            dist, idx = dist.reshape(len(sub), k), idx.reshape(len(sub), k)
+            lab = values[idx]
+            if first:
+                nearest_d[sub] = dist[:, 0]
+                nearest_label[sub] = lab[:, 0]
+            other = lab != nearest_label[sub, None]
+            found = other.any(axis=1)
+            other_d[sub[found]] = dist[found, np.argmax(other[found], axis=1)]
+            rest = ~found
+            if k == n_points:  # a single label
+                other_d[sub[rest]] = np.inf
+            elif k >= max_k:  # every other label is at least this far
+                other_d[sub[rest]] = dist[rest, -1]
+            else:
+                still.append(sub[rest])
+        first = False
+        pending = np.concatenate(still) if still else pending[:0]
         k = min(4 * k, n_points, max_k)
     return nearest_d, nearest_label, other_d
 
@@ -445,18 +460,27 @@ def _far_block(
     :param ring: Original labels of the block and its 1-pixel ring.
     :param origin: Global coordinates of ``ring``'s first pixel.
     :param core: The block in ``ring`` coordinates.
-    :param whole: Whether ``halo`` covers the whole image.
-    :param parts: :func:`_boundary_points` of the chunks within ``halo``.
+    :param whole: Whether every pixel of the image is within ``halo`` of the block
+        and its ring, so no boundary pixel was left out.
+    :param parts: :func:`_boundary_points` of the chunks within ``halo`` (only the
+        points within ``halo`` of ``ring`` are used).
     :return: ``None`` if a pixel's nearest boundary pixel may be farther than ``halo``
         (a nearer one could have been left out).
     """
     ring = _check_labels(ring)
-    points = (
-        np.concatenate([p for p, _ in parts])
-        if parts
-        else np.zeros((0, 2), dtype=np.int64)
+    shape = ring.shape
+    region = (
+        slice(origin[0], origin[0] + shape[0]),
+        slice(origin[1], origin[1] + shape[1]),
     )
-    values = np.concatenate([v for _, v in parts]) if parts else np.zeros(0, ring.dtype)
+    kept_points = []
+    kept_values = []
+    for p, v in parts:
+        keep = _rect_distance2(p[:, 0], p[:, 1], region) <= halo * halo
+        kept_points.append(p[keep])
+        kept_values.append(v[keep])
+    points = np.concatenate(kept_points) if parts else np.zeros((0, 2), dtype=np.int64)
+    values = np.concatenate(kept_values) if parts else np.zeros(0, ring.dtype)
     labels = _expand_far(ring, origin, points, values, halo, whole)
     if labels is None:
         return None
@@ -564,35 +588,55 @@ def _bounding_boxes(label_image: da.Array) -> NDArray:
 
 def _far_task(
     label_image: da.Array,
-    cores: Sequence[tuple[slice, slice]],
+    bounds: Sequence[NDArray],
     core: tuple[slice, slice],
     halo: int,
+    points_cache: dict[tuple[int, int], Any],
 ):
     """Delayed :func:`_far_block` for ``core``, reading the boundary pixels of only
-    the chunks within ``halo`` of the block and its ring."""
+    the chunks within ``halo`` of the block and its ring.
+
+    :param bounds: For each axis, the chunk boundaries (``0`` then the cumulative
+        chunk sizes).
+    :param points_cache: Delayed :func:`_boundary_points` by chunk index, shared by
+        the far blocks so that each chunk is read once.
+    """
     shape = label_image.shape
     region, origin, local = _window(core, 1, shape)
-    window, _, _ = _window(region, halo, shape)
-    whole = all(w.start == 0 and w.stop == n for w, n in zip(window, shape))
+    # every pixel of the image is within halo of the region, so no boundary pixel is
+    # left out (covering each axis is not enough: corners can be farther)
+    corners = np.array(
+        [[0, 0], [0, shape[1] - 1], [shape[0] - 1, 0], [shape[0] - 1, shape[1] - 1]]
+    )
+    whole = bool(
+        _rect_distance2(corners[:, 0], corners[:, 1], region).max() <= halo * halo
+    )
+    # chunks overlapping the window, and their distance to the region along each axis
+    gaps = []
+    ranges = []
+    for b, r, n in zip(bounds, region, shape):
+        w0, w1 = max(r.start - halo, 0), min(r.stop + halo, n)
+        i0 = int(np.searchsorted(b, w0, side="right")) - 1
+        i1 = int(np.searchsorted(b, w1, side="left"))
+        idx = np.arange(i0, i1)
+        lo, hi = b[idx], b[idx + 1] - 1
+        gaps.append(np.maximum(np.maximum(r.start - hi, lo - (r.stop - 1)), 0))
+        ranges.append(idx)
+    d2 = gaps[0][:, None].astype(np.int64) ** 2 + gaps[1][None, :].astype(np.int64) ** 2
     points_fn = dask.delayed(_boundary_points, pure=True)
     parts = []
-    for chunk in cores:
-        if any(c.stop <= w.start or c.start >= w.stop for c, w in zip(chunk, window)):
-            continue
-        # skip chunks whose nearest pixel is farther than halo from the region
-        near = [
-            np.clip(r.start, c.start, c.stop - 1)
-            if c.stop - 1 < r.start
-            else np.clip(r.stop - 1, c.start, c.stop - 1)
-            for c, r in zip(chunk, region)
-        ]
-        if (
-            _rect_distance2(np.array([near[0]]), np.array([near[1]]), region)[0]
-            > halo * halo
-        ):
-            continue
-        read, read_origin, own = _window(chunk, 1, shape)
-        parts.append(points_fn(label_image[read], read_origin, own, region, halo))
+    # skip chunks whose nearest pixel is farther than halo from the region
+    for iy, ix in zip(*np.nonzero(d2 <= halo * halo)):
+        key = (int(ranges[0][iy]), int(ranges[1][ix]))
+        if key not in points_cache:
+            cy, cx = key
+            chunk = (
+                slice(int(bounds[0][cy]), int(bounds[0][cy + 1])),
+                slice(int(bounds[1][cx]), int(bounds[1][cx + 1])),
+            )
+            read, read_origin, own = _window(chunk, 1, shape)
+            points_cache[key] = points_fn(label_image[read], read_origin, own)
+        parts.append(points_cache[key])
     return dask.delayed(_far_block, pure=True)(
         label_image[region], origin, local, halo, whole, *parts
     )
@@ -604,10 +648,13 @@ def _block_results(
     distance: int,
     bounding_boxes: NDArray,
     max_halo: int,
-) -> list[dict[str, Any]]:
+) -> list[Any]:
     """Run :func:`_neighbor_block` on every block (:func:`_far_block` for blocks
     whose halo exceeds ``max_halo``), doubling the halo of blocks whose expanded
-    labels could not be verified (only if `bounding_boxes` are not tight)."""
+    labels could not be verified (only if `bounding_boxes` are not tight).
+
+    :return: Persisted delayed results of the blocks.
+    """
     shape = label_image.shape
     cores = list(da.core.slices_from_chunks(label_image.chunks))
     if distance_method != D_EXPAND:
@@ -615,7 +662,10 @@ def _block_results(
     else:
         halos = _halos_from_boxes(cores, shape, bounding_boxes)
     block_fn = dask.delayed(_neighbor_block, pure=True)
-    done: list[dict[str, Any]] = []
+    bounds = [np.cumsum((0,) + tuple(c)) for c in label_image.chunks]
+    points_cache: dict[tuple[int, int], Any] = {}
+    failed_fn = dask.delayed(_is_none, pure=True)
+    done: list[Any] = []
     pending = list(zip(cores, halos))
     while len(pending) > 0:
         tasks = []
@@ -623,7 +673,7 @@ def _block_results(
         for core, halo in pending:
             if distance_method == D_EXPAND and halo > max_halo:
                 n_far += 1
-                tasks.append(_far_task(label_image, cores, core, halo))
+                tasks.append(_far_task(label_image, bounds, core, halo, points_cache))
             else:
                 window, origin, local = _window(core, halo, shape)
                 tasks.append(
@@ -641,10 +691,13 @@ def _block_results(
                 f"Neighbors: {n_far:,} blocks are far from objects (halo > "
                 f"{max_halo:,} px); their nearest objects are found with a k-d tree."
             )
-        results = dask.compute(*tasks)
+        # results stay where they were computed (on the workers with a distributed
+        # client); only whether each block failed comes back
+        results = dask.persist(*tasks)
+        is_failed = dask.compute(*[failed_fn(r) for r in results])
         failed = []
-        for (core, halo), res in zip(pending, results):
-            if res is None:
+        for (core, halo), res, bad in zip(pending, results, is_failed):
+            if bad:
                 failed.append((core, 2 * halo))
             else:
                 done.append(res)
@@ -657,15 +710,79 @@ def _block_results(
     return done
 
 
-def _centers(parts: Sequence[pd.DataFrame], labels: NDArray) -> NDArray:
-    """``(n, 2)`` centers (y, x) of ``labels`` from per-block sums, computed as
+def _is_none(x: Any) -> bool:
+    return x is None
+
+
+_SUM_COLUMNS = ["ncount", "ny", "nx", "ocount", "oy", "ox", "perimeter", "touching"]
+
+
+def _block_sums(res: dict[str, Any], dtype: np.dtype) -> pd.DataFrame:
+    """A block's per-object sums as one data frame with a ``label`` column."""
+    n = res["ncenters"].add_prefix("n")
+    o = res["ocenters"].add_prefix("o")
+    df = pd.concat(
+        [
+            n,
+            o,
+            res["perimeter"].rename("perimeter"),
+            res["touching"].rename("touching"),
+        ],
+        axis=1,
+    )
+    df = df.reindex(columns=_SUM_COLUMNS).fillna(0).astype(np.int64)
+    df.index = df.index.astype(dtype)
+    return df.rename_axis("label").reset_index()
+
+
+def _block_pairs(res: dict[str, Any], dtype: np.dtype) -> pd.DataFrame:
+    return res["pairs"].astype(dtype)
+
+
+def _reduce_blocks(
+    results: Sequence[Any], dtype: np.dtype
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Per-object sums and number of distinct neighbors, reduced on the workers so
+    that only per-object rows come back.
+
+    :return: Sums indexed by label (``_SUM_COLUMNS``) and neighbor counts by label.
+    """
+    sum_meta = pd.DataFrame(
+        {"label": pd.Series(dtype=dtype)}
+        | {c: pd.Series(dtype=np.int64) for c in _SUM_COLUMNS}
+    )
+    pair_meta = pd.DataFrame({"k": pd.Series(dtype=dtype), "j": pd.Series(dtype=dtype)})
+    if len(results) == 0:
+        return sum_meta.set_index("label"), pd.Series(dtype=np.int64)
+    sums_fn = dask.delayed(_block_sums, pure=True)
+    pairs_fn = dask.delayed(_block_pairs, pure=True)
+    sums = dd.from_delayed(
+        [sums_fn(r, dtype) for r in results], meta=sum_meta, verify_meta=False
+    )
+    pairs = dd.from_delayed(
+        [pairs_fn(r, dtype) for r in results], meta=pair_meta, verify_meta=False
+    )
+    split_out = max(1, len(results) // 16)
+    # pairs found by several blocks are dropped by a hash shuffle, so no task holds
+    # all of them. The task-based shuffle runs on any scheduler (p2p, the default
+    # when a distributed client exists, fails on the others).
+    with dask.config.set({"dataframe.shuffle.method": "tasks"}):
+        counts = pairs.drop_duplicates(split_out=split_out).groupby("k").size()
+        total, n_neighbors = dask.compute(sums.groupby("label").sum(), counts)
+    # the groupby can widen the label dtype (for example with empty blocks)
+    total.index = total.index.astype(dtype)
+    n_neighbors.index = n_neighbors.index.astype(dtype)
+    return total, n_neighbors
+
+
+def _centers(sums: pd.DataFrame, prefix: str) -> NDArray:
+    """``(n, 2)`` centers (y, x) from summed coordinates, computed as
     ``scipy.ndimage.center_of_mass`` does (exact integer sums divided by the count)."""
-    sums = pd.concat(parts).groupby(level=0).sum().reindex(labels)
-    count = sums["count"].to_numpy(np.float64)
+    count = sums[f"{prefix}count"].to_numpy(np.float64)
     return np.stack(
         [
-            sums["y"].to_numpy(np.float64) / count,
-            sums["x"].to_numpy(np.float64) / count,
+            sums[f"{prefix}y"].to_numpy(np.float64) / count,
+            sums[f"{prefix}x"].to_numpy(np.float64) / count,
         ],
         axis=1,
     )
@@ -678,18 +795,33 @@ def _closest(ocenters: NDArray, ncenters: NDArray) -> dict[str, NDArray]:
     stable sort for the object numbers, so ties go to the lower label, and uses an
     unordered partition for the distances and the angle. Both are reproduced from the
     nearest ``_N_CANDIDATES`` centers by recomputing their distances with cp-measure's
-    formula and sorting them stably by index.
+    formula and sorting them stably by index. Where the farthest candidate is as far
+    as the third closest (so centers left out may tie with it), every center within
+    that distance is sorted instead.
     """
     n = len(ncenters)
     k = min(n, _N_CANDIDATES)
-    _, idx = cKDTree(ncenters).query(ocenters, k=k)
+    tree = cKDTree(ncenters)
+    _, idx = tree.query(ocenters, k=k)
     idx = idx.reshape(len(ocenters), k)
     # sort candidates by index, then stably by distance: ties go to the lower index
     idx = np.sort(idx, axis=1)
     dy = ocenters[:, [0]] - ncenters[idx, 0]
     dx = ocenters[:, [1]] - ncenters[idx, 1]
     dr = np.sqrt(dy * dy + dx * dx)
-    order = np.take_along_axis(idx, np.argsort(dr, axis=1, kind="stable"), axis=1)
+    sort = np.argsort(dr, axis=1, kind="stable")
+    order = np.take_along_axis(idx, sort, axis=1)
+    if k < n:
+        dr_sorted = np.take_along_axis(dr, sort, axis=1)
+        m = min(3, k)  # only the three closest are used
+        # tolerance: the tree's distances may differ from cp-measure's in the last bits
+        radius = dr_sorted[:, m - 1] * (1 + 1e-9) + 1e-9
+        for i in np.nonzero(dr_sorted[:, -1] <= radius)[0]:
+            near = np.sort(tree.query_ball_point(ocenters[i], radius[i]))
+            ndy = ocenters[i, 0] - ncenters[near, 0]
+            ndx = ocenters[i, 1] - ncenters[near, 1]
+            ndr = np.sqrt(ndy * ndy + ndx * ndx)
+            order[i, :m] = near[np.argsort(ndr, kind="stable")[:m]]
 
     out: dict[str, NDArray] = {
         M_FIRST_CLOSEST_OBJECT_NUMBER: order[:, 0],
@@ -724,30 +856,50 @@ def dask_neighbors(
     max_halo: int = 1024,
 ) -> dd.DataFrame:
     """Measure object neighbors on the whole label image, as cp-measure's
-    ``measureobjectneighbors(label_image, label_image, ...)`` does, block by block.
+    ``measureobjectneighbors(label_image, label_image, ...)`` does, one block at a
+    time, without loading the image into memory.
 
-    The values equal those computed on the whole image in memory, with the object
-    numbers given as the original labels, except where two candidates are exactly
-    equally near (the distance transform's choice of nearest foreground pixel, or the
-    order of equally distant centers in the distances and the angle).
+    The values equal cp-measure's on the whole image in memory, whatever the chunks,
+    with object numbers (``FirstClosestObjectNumber``, ``SecondClosestObjectNumber``)
+    given as the original labels. The one known exception is
+    ``AngleBetweenNeighbors`` for an object whose second and third nearest other
+    centers are exactly equally far: cp-measure picks one of them with
+    ``np.argpartition``, whose choice among ties is not specified, so the angle can
+    differ (often 0 against 180 degrees). Among equally near foreground pixels, the
+    expanded labels choose as ``scipy.ndimage.distance_transform_edt`` does (the
+    smallest column, then the smallest row); this matches SciPy in the tests, but SciPy
+    does not document it.
 
-    :param label_image: 2D label image, chunked into the blocks to compute.
-    :param distance_method: cp-measure's ``D_EXPAND``, ``D_WITHIN`` or ``D_ADJACENT``.
-    :param distance: Neighbor distance, used with ``D_WITHIN``.
+    The blocks are computed (with the current scheduler or ``distributed`` client)
+    before this function returns. Their results stay on the workers; only one row per
+    object comes back to the client.
+
+    :param label_image: 2D integer label image (0 is background). Each chunk is a
+        block; a NumPy array is wrapped with dask's default chunks.
+    :param distance_method: cp-measure's ``D_EXPAND`` (objects expanded until they
+        touch), ``D_WITHIN`` (within `distance` pixels) or ``D_ADJACENT`` (touching).
+    :param distance: Neighbor distance in pixels, used with ``D_WITHIN``.
     :param labels: Objects to return rows for (all objects in the image by default).
-        The other objects are still neighbors.
+        Labels not in the image are ignored. The other objects still count as
+        neighbors.
     :param bounding_boxes: ``(n, 4)`` minimum y, minimum x, maximum y and maximum x
-        (exclusive) of the objects (all of them or a subset), for example from
-        :func:`~scallops.features.find_objects.find_objects`. Used with ``D_EXPAND`` to
-        size the halo each block reads around itself to expand the labels. Computed
-        from `label_image` (one more pass over it) if not given.
-    :param max_halo: With ``D_EXPAND``, blocks whose halo would be larger (blocks far
-        from every object, such as the empty corners of a well) find each pixel's
-        nearest object with a k-d tree on the boundary pixels of the objects within
-        the halo, instead of a distance transform of the block plus its halo, so their
-        memory does not grow with the halo.
-    :return: Dask DataFrame indexed by label, with known divisions. The values are
-        computed before it returns.
+        (exclusive) of every object in `label_image`, for example from
+        :func:`~scallops.features.find_objects.find_objects` before any filtering. Used
+        with ``D_EXPAND`` to size the halo each block reads around itself to expand
+        the labels. Computed from `label_image` (one more pass over it) if not given.
+        Boxes of only some objects, or that are not tight, still give the right
+        values, but blocks far from the given boxes get large halos and are slower.
+    :param max_halo: Largest halo, in pixels, for a distance transform with
+        ``D_EXPAND``. Blocks that need a larger one (blocks far from every object,
+        such as the empty corners of a well) instead find each pixel's nearest object
+        with a k-d tree on the objects' boundary pixels within the halo, so their
+        memory grows with the block and those boundary pixels, not with the halo's
+        area.
+    :return: Dask DataFrame indexed by label (sorted, with known divisions), with
+        cp-measure's column names, ``Neighbors_{measurement}_{suffix}`` where the
+        suffix is ``Expanded``, ``Adjacent`` or the distance (for example
+        ``Neighbors_NumberOfNeighbors_5`` with ``D_WITHIN``). Its partitions are
+        already in memory.
 
     :example:
 
@@ -766,23 +918,26 @@ def dask_neighbors(
         raise ValueError(f"Expected a 2D label image, got shape {label_image.shape}")
     if distance_method == D_WITHIN and distance < 1:
         raise ValueError(f"distance must be >= 1, got {distance}")
+    if 0 in label_image.shape:
+        label_image = da.zeros((1, 1), dtype=label_image.dtype)  # no objects
+    # zero-size chunks (from slicing or rechunking) have no blocks to measure
+    chunks = tuple(tuple(c for c in axis if c > 0) for axis in label_image.chunks)
+    if chunks != label_image.chunks:
+        label_image = label_image.rechunk(chunks)
 
     boxes: NDArray = np.zeros((0, 4), dtype=np.int64)
     if distance_method == D_EXPAND:
         if bounding_boxes is not None:
-            boxes = np.asarray(bounding_boxes)
+            boxes = np.asarray(bounding_boxes).reshape(-1, 4)
         if len(boxes) == 0:
             boxes = _bounding_boxes(label_image)
-    blocks: list[dict[str, Any]] = []
+    blocks: list[Any] = []
     if distance_method != D_EXPAND or len(boxes) > 0:  # else there are no objects
         blocks = _block_results(label_image, distance_method, distance, boxes, max_halo)
-    all_labels = np.unique(
-        np.concatenate(
-            [b["ncenters"].index.to_numpy() for b in blocks]
-            + [np.zeros(0, label_image.dtype)]
-        )
-    )
-    all_labels = all_labels[all_labels > 0]
+    sums, n_neighbors = _reduce_blocks(blocks, label_image.dtype)
+    sums = sums.sort_index()
+    sums = sums[(sums["ncount"] > 0) & (sums.index > 0)]
+    all_labels = sums.index.to_numpy()
     n = all_labels.size
     names = [
         M_NUMBER_OF_NEIGHBORS,
@@ -803,35 +958,18 @@ def dask_neighbors(
         M_PERCENT_TOUCHING: np.zeros(n),
     }
     if n > 1:  # cp-measure measures nothing for a single object
-        ncenters = _centers([b["ncenters"] for b in blocks], all_labels)
-        ocenters = (
-            ncenters
-            if distance_method != D_EXPAND
-            else _centers([b["ocenters"] for b in blocks], all_labels)
-        )
+        ncenters = _centers(sums, "n")
+        ocenters = ncenters if distance_method != D_EXPAND else _centers(sums, "o")
         closest = _closest(ocenters, ncenters)
         for key in (M_FIRST_CLOSEST_OBJECT_NUMBER, M_SECOND_CLOSEST_OBJECT_NUMBER):
             closest[key] = all_labels[closest[key]].astype(np.int64)
         values.update(closest)
 
-        pairs = pd.concat([b["pairs"] for b in blocks]).drop_duplicates()
-        values[M_NUMBER_OF_NEIGHBORS] = (
-            pairs.groupby("k").size().reindex(all_labels, fill_value=0)
+        values[M_NUMBER_OF_NEIGHBORS] = n_neighbors.reindex(
+            all_labels, fill_value=0
         ).to_numpy(np.float64)
-        perimeter = (
-            pd.concat([b["perimeter"] for b in blocks])
-            .groupby(level=0)
-            .sum()
-            .reindex(all_labels, fill_value=0)
-            .to_numpy()
-        )
-        touching = (
-            pd.concat([b["touching"] for b in blocks])
-            .groupby(level=0)
-            .sum()
-            .reindex(all_labels, fill_value=0)
-            .to_numpy()
-        )
+        perimeter = sums["perimeter"].to_numpy()
+        touching = sums["touching"].to_numpy()
         values[M_PERCENT_TOUCHING] = touching * 100 / perimeter
 
     df = pd.DataFrame(
