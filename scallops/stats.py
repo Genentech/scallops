@@ -862,7 +862,7 @@ def random_effects_meta_analysis_mannwhitneyu(
     U_statistics: Sequence[float] | dict[str, float],
     sample_sizes: Sequence[tuple[int, int]],
     pvalues: Sequence[float],
-    estimation_method: Literal["pm", "dl"] = "pm",
+    estimation_method: Literal["pm", "dl", "reml"] = "pm",
     alpha: float = 0.05,
 ) -> tuple:
     """Perform meta-analysis on Mann-Whitney U statistics by converting them to CLES, and then using
@@ -874,7 +874,8 @@ def random_effects_meta_analysis_mannwhitneyu(
         where keys are study names and values are U statistics.
     :param sample_sizes: List of tuples (n1, n2) representing sample sizes for each study.
     :param estimation_method: Method for the estimation of Tau's effect size and variance.
-        Can be either 'pm' as Paule-Mandel or 'dl' as DerSimonian-Laird. Default 'pm'.
+        Can be 'pm' as Paule-Mandel, 'dl' as DerSimonian-Laird, or 'reml' as restricted
+        maximum likelihood. Default 'pm'.
     :return: A namedtuple containing the combined effect size, its variance, CI if applicable, and the p-value.
 
     :example:
@@ -916,7 +917,7 @@ def random_effects_meta_analysis_mannwhitneyu(
         combined_effect, combined_variance, tau_squared = combine_effects_reml(
             cles, variances
         )
-        tts = stats.t.ppf(1 - (alpha / 2), len(combined_effect) - 1) * combined_variance
+        tts = stats.t.ppf(1 - (alpha / 2), len(cles) - 1) * np.sqrt(combined_variance)
         ci = (combined_effect - tts, combined_effect + tts)
     else:
         res = combine_effects(
@@ -969,12 +970,13 @@ def reml_likelihood(tau_squared: float, effects: NDArray, variances: NDArray) ->
     # Compute total variance
     total_variance = variances + tau_squared
 
-    # Compute weighted effects
-    weighted_effects = effects / total_variance
-
-    # Compute negative log-likelihood
+    # REML log-likelihood, with the effects centered on their weighted mean
+    weights = 1 / total_variance
+    mean_effect = np.sum(weights * effects) / np.sum(weights)
     likelihood = -0.5 * (
-        np.sum(np.log(total_variance)) + np.sum(effects * weighted_effects)
+        np.sum(np.log(total_variance))
+        + np.log(np.sum(weights))
+        + np.sum(weights * (effects - mean_effect) ** 2)
     )
 
     return -likelihood
