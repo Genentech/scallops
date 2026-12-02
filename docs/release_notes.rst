@@ -15,6 +15,7 @@ Release Notes
       on the whole image with ``dask_get_granularity``, as CellProfiler does, instead of on
       each batch of objects, so its values change: the subsampling, background and
       reconstruction depend on the whole image.
+    * ``scallops find-objects is faster on large label images.
 
 * v1.0.3, November 20, 2026
     * When registering timepoints of the moving image to each other (no fixed image),
