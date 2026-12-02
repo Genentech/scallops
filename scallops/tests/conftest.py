@@ -40,6 +40,25 @@ def client():
 
 
 @pytest.fixture(scope="module")
+def cluster_client():
+    """A local ``distributed`` cluster of two single-threaded worker processes
+    with 2 GB memory limits each, as the default client for the module, for
+    tests that need several workers or memory limits (``client`` has one worker
+    and no limit). Tests that want a local scheduler set one with
+    ``dask.config.set``."""
+    with (
+        LocalCluster(
+            n_workers=2,
+            threads_per_worker=1,
+            memory_limit=2e9,
+            dashboard_address=None,
+        ) as cluster,
+        Client(cluster) as client,
+    ):
+        yield client
+
+
+@pytest.fixture(scope="module")
 def test_feature_table():
     return pd.DataFrame(
         data=dict(

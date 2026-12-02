@@ -70,7 +70,9 @@ pytest -m "not cli_e2e"                     # skip slow end-to-end CLI/WDL tests
 - pytest runs with `--doctest-modules --strict-markers`, so docstring examples run as tests and any
   new marker must be registered under `[tool.pytest.ini_options].markers` in `pyproject.toml`.
 - `xfail_strict = true`: an xfail test that passes counts as a failure.
-- Use the `client` fixture in `conftest.py` for tests that need a Dask cluster.
+- Use the `client` fixture in `conftest.py` for tests that need a Dask cluster, or
+  `cluster_client` (two workers with 2 GB memory limits) when a test needs several workers or
+  memory limits.
 - WDL tests (`test_wdl.py`) need `miniwdl`; they run through the local container backend
   `miniwdl_local` (`scallops/_miniwdl_local.py`, registered as a miniwdl plugin entry point),
   which runs tasks without containers. It lives in the package, not `tests/`, because tests are
@@ -81,6 +83,12 @@ pytest -m "not cli_e2e"                     # skip slow end-to-end CLI/WDL tests
 
 - Ruff handles linting and formatting (line length 88, target py312; rules E4/E7/E9/F plus isort).
   Run `ruff check --fix . && ruff format .`, or just `pre-commit run --all-files`, which also runs mypy.
+- Code you write or change must pass the pre-commit hooks before you call the work done: run
+  `pre-commit run --files <every file you touched>` (tracked or new) and fix every failure, then
+  rerun until all hooks pass. Ruff passing is not enough: mypy runs too, and commonly flags
+  empty containers that need an annotation (`blocks: list[list[int]] = []`) and a list
+  assigned items of two types (`list[X | None]`). Fix type errors with annotations, not
+  `# type: ignore`, and don't reformat files you didn't otherwise change.
 - Pre-commit blocks commits straight to `main`, so work on a branch.
 - Docstrings use Sphinx/reST field lists (`:param x:`, `:return:`) and usually include an
   `:example:` with a `.. code-block:: python`. Type-hint public functions.
