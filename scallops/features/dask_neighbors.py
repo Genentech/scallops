@@ -162,7 +162,6 @@ def _neighbor_block(
             dist, (ii, jj) = ndi.distance_transform_edt(
                 ~fg, return_distances=True, return_indices=True
             )
-            labels = window[ii, jj]
             if not whole:
                 ring = tuple(
                     slice(max(s.start - 1, 0), min(s.stop + 1, n))
@@ -171,6 +170,13 @@ def _neighbor_block(
                 cut = _cut_distance(window.shape, origin, image_shape)
                 if not np.all(dist[ring] < cut[ring]):
                     return None
+            # _block_stats needs only core +/- (d + 1) (d = 1), not the halo: crop
+            # before expanding the labels and measuring
+            crop, crop_origin, crop_core = _window(core, 2, window.shape)
+            labels = window[ii[crop], jj[crop]]
+            window = window[crop]
+            origin = (origin[0] + crop_origin[0], origin[1] + crop_origin[1])
+            core = crop_core
         return _block_stats(labels, window, origin, core, 1)
     d = 1 if distance_method == D_ADJACENT else distance
     return _block_stats(window, window, origin, core, d)

@@ -252,8 +252,9 @@ def single_feature(
         label_image = da.from_zarr(zarr_labels)
         label_prefix = _label_name_to_prefix[label_name]
         merged_df = None
-        # boxes of every object in label_image, for neighbors' halos: known only when
-        # find_objects runs here (an objects or merged file may be filtered)
+        # boxes for neighbors' halos, taken before any filtering here. Boxes of only
+        # some objects (an objects or merged file may already be filtered) still give
+        # exact values; blocks far from every given box just get larger halos.
         all_bounding_boxes = None
         bounding_box_columns = [
             f"{label_prefix}_AreaShape_BoundingBoxMinimum_Y",
@@ -270,6 +271,13 @@ def single_feature(
                 image_key=image_key,
                 label_filter=label_filter,
             )
+            if merged_df is not None and all(
+                c in merged_df.columns for c in bounding_box_columns
+            ):
+                # rows without a box (e.g. from an outer join) are left out
+                boxes = merged_df[bounding_box_columns].dropna()
+                if len(boxes) > 0:
+                    all_bounding_boxes = boxes.to_numpy(np.int64)
 
         if image.data.chunksize[:-1] != label_image.chunksize:
             label_image = label_image.rechunk(image.data.chunksize[:-1])

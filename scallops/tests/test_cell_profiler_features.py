@@ -1,4 +1,6 @@
 import logging
+import sys
+from subprocess import check_call
 
 import dask
 import dask.array as da
@@ -6,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.ndimage as ndi
+import xarray as xr
 from cp_measure.core.measurecolocalization import (
     get_correlation_pearson,
 )
@@ -18,6 +21,8 @@ from cp_measure.multimask.measureobjectneighbors import (
 )
 
 import scallops.features.dask_neighbors as dn
+from scallops.__main__ import main as scallops_main
+from scallops.experiment.elements import Experiment
 from scallops.features.cp_measure_wrapper import (
     cp_size_shape,
     cp_texture,
@@ -88,7 +93,7 @@ def test_neighbors(
     label_image = experiment_c_A1_102_cells.squeeze().data
     expected = _cp_neighbors(label_image, method, distance)
     # max_halo=0: every block expands its labels with the k-d tree
-    with caplog.at_level(logging.INFO, logger="scallops"):
+    with caplog.at_level(logging.DEBUG, logger="scallops"):
         df = dask_neighbors(
             da.from_array(label_image, chunks=chunks),
             distance_method=method,
@@ -127,7 +132,7 @@ def test_neighbors_bounding_box_halos(experiment_c_A1_102_cells, chunks, every, 
             max(ys.start - 1, 0) : ys.stop + 1, max(xs.start - 1, 0) : xs.stop + 1
         ]
         assert halo >= ring.max() + 1
-    with caplog.at_level(logging.INFO, logger="scallops"):
+    with caplog.at_level(logging.DEBUG, logger="scallops"):
         df = dask_neighbors(image, bounding_boxes=boxes).compute()
     assert "need a larger halo" not in caplog.text
     pd.testing.assert_frame_equal(
@@ -139,7 +144,7 @@ def test_neighbors_bounding_box_halos(experiment_c_A1_102_cells, chunks, every, 
 def test_neighbors_synthetic_bounding_box_halos(caplog):
     # far from every object: the left half is empty
     label_image = _synthetic_labels()
-    with caplog.at_level(logging.INFO, logger="scallops"):
+    with caplog.at_level(logging.DEBUG, logger="scallops"):
         df = dask_neighbors(
             da.from_array(label_image, chunks=(23, 41)),
             bounding_boxes=_bounding_boxes(label_image),
@@ -253,7 +258,7 @@ def test_neighbors_wrong_bounding_boxes(max_halo, caplog):
     # boxes that are not the objects' give halos that are too small: the blocks that
     # fail the check are recomputed with larger ones
     label_image = _synthetic_labels()
-    with caplog.at_level(logging.INFO, logger="scallops"):
+    with caplog.at_level(logging.DEBUG, logger="scallops"):
         df = dask_neighbors(
             da.from_array(label_image, chunks=(23, 41)),
             bounding_boxes=np.array([[0, 0, 1, 1]]),
@@ -321,7 +326,7 @@ def test_neighbors_label_features(
         experiment_c_A1_102_pheno.isel(t=0, z=0).transpose(*("y", "x", "c")).data
     )
     objects_df = find_objects(label_image)
-    with caplog.at_level(logging.INFO, logger="scallops"):
+    with caplog.at_level(logging.DEBUG, logger="scallops"):
         df = label_features(
             objects_df=objects_df,
             label_image=label_image
@@ -421,6 +426,66 @@ def test_neighbors_label_features_all_bounding_boxes(
     pd.testing.assert_frame_equal(
         df.sort_index(),
         expected.loc[subset.index.sort_values()],
+        check_exact=True,
+        check_names=False,
+    )
+
+
+@pytest.mark.features
+def test_neighbors_cli_objects_bounding_boxes(
+    tmp_path, experiment_c_A1_102_cells, monkeypatch
+):
+    # with --objects, the halos are sized from the objects file's boxes, taken before
+    # --cell-min-area filters it (no pass over the label image to compute them)
+    labels = experiment_c_A1_102_cells.squeeze()
+    zarr_path = str(tmp_path / "test.zarr")
+    objects_path = str(tmp_path / "objects")
+    output_path = str(tmp_path / "features")
+    exp = Experiment()
+    exp.images["test"] = xr.DataArray(
+        np.zeros((1,) + labels.shape, np.uint16), dims=["c", "y", "x"]
+    )
+    exp.labels["test-cell"] = labels
+    exp.save(zarr_path)
+    check_call(
+        ["scallops", "find-objects", "--labels", zarr_path]
+        + ["--label-pattern", "{well}", "--output", objects_path]
+    )
+    objects_df = find_objects(labels.data)
+    min_area = int(objects_df["AreaShape_Area"].median())
+
+    def fail(*args, **kwargs):
+        raise AssertionError("bounding boxes computed from the label image")
+
+    n_boxes = []
+    halos_from_boxes = dn._halos_from_boxes
+
+    def record(cores, shape, bounding_boxes, *args, **kwargs):
+        n_boxes.append(len(bounding_boxes))
+        return halos_from_boxes(cores, shape, bounding_boxes, *args, **kwargs)
+
+    monkeypatch.setattr(dn, "_bounding_boxes", fail)
+    monkeypatch.setattr(dn, "_halos_from_boxes", record)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["scallops", "features", "--images", zarr_path, "--labels", zarr_path]
+        + ["--objects", objects_path, "--features-cell", "neighbors"]
+        + ["--cell-min-area", str(min_area), "--output", output_path]
+        + ["--client", "none"],
+    )
+    scallops_main()
+    assert n_boxes == [len(objects_df)]
+    df = pd.read_parquet(f"{output_path}/cell/test.parquet")
+    df.columns = df.columns.str.removeprefix("Cells_")
+    kept = objects_df.index[objects_df["AreaShape_Area"] >= min_area]
+    assert 0 < len(kept) < len(objects_df)
+    expected = _feature_names(_cp_neighbors(labels.data, D_EXPAND, 5), D_EXPAND, 5).loc[
+        kept.sort_values()
+    ]
+    pd.testing.assert_frame_equal(
+        df.sort_index()[expected.columns],
+        expected,
         check_exact=True,
         check_names=False,
     )
@@ -606,7 +671,7 @@ def test_neighbors_far_window_spans_axes_not_corners(size, caplog):
     label_image = np.zeros((200, 200), dtype=np.int32)
     label_image[190:200, 190:200] = 1
     label_image[190:200, 170:180] = 2
-    with caplog.at_level(logging.INFO, logger="scallops"):
+    with caplog.at_level(logging.DEBUG, logger="scallops"):
         df = dask_neighbors(
             da.from_array(label_image, chunks=50),
             bounding_boxes=np.array([[0, 0, size, size]]),
