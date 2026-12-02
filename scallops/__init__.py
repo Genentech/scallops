@@ -1,3 +1,4 @@
+import logging
 import warnings
 
 import anndata
@@ -15,5 +16,17 @@ warnings.filterwarnings(
     message="Unclosed client.*|.*client_session.*|Unclosed connector.*",
     category=ResourceWarning,
 )
+
+
+def _drop_unclosed_aiohttp(record: logging.LogRecord) -> bool:
+    # aiohttp's ClientSession/connector __del__ also reports unclosed sessions (e.g.
+    # s3fs sessions left open at exit) via loop.call_exception_handler, which asyncio's
+    # default handler logs as an error on the "asyncio" logger
+    return not record.getMessage().startswith(
+        ("Unclosed client session", "Unclosed connector")
+    )
+
+
+logging.getLogger("asyncio").addFilter(_drop_unclosed_aiohttp)
 anndata.settings.auto_shard_zarr_v3 = False
 zarr.config.set({"array.rectilinear_chunks": True})

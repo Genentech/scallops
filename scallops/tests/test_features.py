@@ -212,7 +212,6 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
             label_image=da.from_array(label_image, chunks=(100, 100)),
             features=features,
             normalize=False,
-            overlap=20,
         )
         .compute()
         .sort_index()
@@ -245,7 +244,6 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     ]
     # columns that are not equal if computed in chunks
 
-    neighbors_cols = test_df.columns[test_df.columns.str.contains("Neighbors")].tolist()
     granularity_cols = test_df.columns[
         test_df.columns.str.contains("Granularity")
     ].tolist()
@@ -259,8 +257,7 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     spots_cols = test_df.columns[test_df.columns.str.contains("Spots_Count")].tolist()
 
     drop_cols = (
-        neighbors_cols
-        + granularity_cols
+        granularity_cols
         + zernike_cols
         + radial_dist_zernike_cols
         + location_cols
@@ -269,9 +266,6 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     for col in spots_cols:
         cor = np.corrcoef(test_df[col], test_df_no_chunking[col])[0, 1]
         assert cor > 0.6, f"{col}, {cor}"
-    for col in neighbors_cols:
-        cor = np.corrcoef(test_df[col], test_df_no_chunking[col])[0, 1]
-        assert cor > 0.98, f"{col}, {cor}"
 
     # Zernike features depend only on each object's pixels, so chunking must not
     # change them beyond floating-point rounding

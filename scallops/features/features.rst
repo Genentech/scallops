@@ -41,7 +41,12 @@ CellProfiler Features
 
 * `neighbors <https://cellprofiler-manual.s3.amazonaws.com/CellProfiler-4.2.8/modules/measurement.html#measureobjectneighbors>`_
     Calculates how many neighbors each object has and records various properties about the neighbors’ relationships,
-    including the percentage of an object’s edge pixels that touch a neighbor.
+    including the percentage of an object’s edge pixels that touch a neighbor. Measured on the whole label image,
+    so the values do not depend on the chunks. Parameters:
+
+    #. method: ``expand`` (objects are expanded until they touch, default), ``adjacent`` (touching), or ``within``
+       (within `distance` pixels).
+    #. distance: Neighbor distance in pixels, used with ``within`` (default 5).
 
 * `colocalization <https://cellprofiler-manual.s3.amazonaws.com/CellProfiler-4.2.8/modules/measurement.html#measurecolocalization>`_
     Measures the colocalization and correlation between intensities in different channels on a pixel-by-pixel

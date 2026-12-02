@@ -18,7 +18,7 @@ import pandas as pd
 import skimage.util
 import zarr
 from dask import delayed
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from scallops.features.constants import _features, _features_rewrite
 from scallops.features.puncta import puncta
@@ -62,9 +62,10 @@ def _feature_block(
     :param intensity_image: Intensity image(s).
     :param funcs: List of feature extraction functions.
     :param labels: List of labels to extract features from.
-    :param sl: Block slices.
     :param channel_names: Channel names.
+    :param sl: Block slices.
     :param normalize: Whether to normalize image.
+    :param label_filter: If given, only these labels are measured.
     :return: DataFrame containing extracted features.
     """
 
@@ -188,18 +189,20 @@ def _bind_nuclei_labels(
 
 def label_features(
     objects_df: pd.DataFrame,
-    label_image: da.Array | zarr.Array,
+    label_image: da.Array | zarr.Array | NDArray,
     intensity_image: da.Array | zarr.Array | Sequence[zarr.Array] | None,
     features: Iterable[str],
     channel_names: dict[int | str, str] | None = None,
     normalize: bool = True,
     bounding_box_columns: Sequence[str] | None = None,
-    overlap: int | None = None,
     nuclei_label_image: da.Array | zarr.Array | NDArray | None = None,
+    all_bounding_boxes: ArrayLike | None = None,
 ) -> dd.DataFrame | pd.DataFrame:
     """Extract features from labeled regions in the image.
 
-    :param objects_df: Data frame containing labeled regions from `find_objects`.
+    :param objects_df: Data frame containing labeled regions from
+        :func:`~scallops.features.find_objects.find_objects`, indexed by label. May be
+        filtered to exclude some labels in `label_image`: only its objects get rows.
     :param label_image: Labeled regions.
     :param intensity_image: Either a single dask/numpy array with dimensions (y, x, c), where
         ``shape[:-1]`` must equal `label_image`'s shape; or a zarr array, or sequence of zarr
@@ -209,21 +212,32 @@ def label_features(
     :param features: Features to extract.
     :param channel_names: Dictionary mapping channel index to channel names.
     :param normalize: Whether to normalize image.
-    :param bounding_box_columns: Columns to use for BoundingBoxMinimum_Y,
-        BoundingBoxMinimum_X, BoundingBoxMaximum_Y, and BoundingBoxMaximum_X
-    :param overlap: Chunk overlap.
+    :param bounding_box_columns: Columns in `objects_df` to use for
+        BoundingBoxMinimum_Y, BoundingBoxMinimum_X, BoundingBoxMaximum_Y, and
+        BoundingBoxMaximum_X. By default, the columns containing
+        ``AreaShape_BoundingBoxMinimum_`` and ``AreaShape_BoundingBoxMaximum_``.
     :param nuclei_label_image: Optional nuclei labels with the same shape as
         `label_image`. Used only by `puncta`, to anchor its spatial features on
         each ROI's nucleus. A zarr or numpy array is recommended: a dask array
         works, but its chunks are recomputed by every block that reads them.
+    :param all_bounding_boxes: Optional ``(n, 4)`` minimum y, minimum x, maximum y and
+        maximum x (exclusive) of every object in `label_image`, for example the
+        bounding box columns of :func:`~scallops.features.find_objects.find_objects`
+        before any filtering. Used only by `neighbors` with ``expand``, to size the
+        halos it reads; computed from `label_image` (one more pass over it) if not
+        given. `objects_df`'s boxes are not used because it may be filtered.
     :return: A dask DataFrame, unless `label_image` is a plain numpy array, in which case the
         result is computed and returned as a pandas DataFrame. Granularity is measured on the
         whole image (not per object), with
         :func:`~scallops.features.dask_granularity.dask_get_granularity`, which computes it
         before this function returns: its partitions are already in memory (on the workers,
-        with a ``distributed`` client), so create the client before calling this. With
-        `normalize`, granularity converts the image to float64 (other features keep float32
-        input as float32), so its values match cp-measure's ``precision="float64"``.
+        with a ``distributed`` client), so create the client before calling this.
+        Neighbors are also measured on the whole image, with
+        :func:`~scallops.features.dask_neighbors.dask_neighbors`, so they equal
+        cp-measure's on the whole image whatever the chunks (see there for the one
+        exception, exact ties in the angle). Every object in `label_image` counts as a
+        neighbor, including objects not in `objects_df`. They are also computed before
+        this function returns.
     """
     is_numpy = False
     if isinstance(label_image, np.ndarray):
@@ -321,8 +335,14 @@ def label_features(
         raise ValueError("No features to compute.")
 
     unique_func_names = {func.func.__name__ for func in funcs}
-    DEFAULT_PADDING = {"cp_intensity": 1, "neighbors": 100, "puncta": 1}
-    padding = overlap if overlap is not None else 0
+    DEFAULT_PADDING = {
+        "cp_intensity": 1,
+        "puncta": 1,
+        "cp_intensity_distribution_radial": 1,
+    }
+    # cp_intensity edge features use find_boundaries, which treats an object's
+    # outermost pixels as non-edge if the crop ends right at its bounding box.
+    padding = 0
     for key in DEFAULT_PADDING.keys():
         if key in unique_func_names:
             padding = max(padding, DEFAULT_PADDING[key])
@@ -332,10 +352,11 @@ def label_features(
     channel_names_delayed = delayed(channel_names_)
     UNIFORM_CHUNK_FUNC_NAMES = {"spot_count"}
     # Measured on the whole image, not per batch of objects: granularity's
-    # subsampling, background and reconstruction depend on the full image.
-    # Each must accept ``labels`` (objects_df's labels, the objects to measure)
-    # and return a dask DataFrame indexed by label (see the call below).
-    CUSTOM_FUNC_NAMES = {"get_granularity"}
+    # subsampling, background and reconstruction depend on the full image, and an
+    # object's neighbors can be anywhere in it. Each must accept ``labels``
+    # (objects_df's labels, the objects to measure) and return a dask DataFrame
+    # indexed by label (see the call below).
+    CUSTOM_FUNC_NAMES = {"get_granularity", "neighbors"}
     uniform_chunk_funcs = []
     custom_dask_funcs = []
     funcs_ = []
@@ -473,13 +494,17 @@ def label_features(
             label_image, intensity_image, normalize
         )
         for f in custom_dask_funcs:
+            kwargs: dict[str, Any] = {}
+            if f.func.__name__ == "neighbors":
+                # halos are sized from boxes of every object in label_image
+                kwargs["bounding_boxes"] = all_bounding_boxes
             df = f(
-                c=f.keywords["c"],
                 channel_names=channel_names_,
                 label_image=label_image_dask,
                 intensity_image=intensity_image_dask,
                 # Only objects_df's objects are measured (on the whole image).
                 labels=objects_df.index.values,
+                **kwargs,
             )
             df.index.name = "label"
             results.append(df.compute() if is_numpy else df)
@@ -501,35 +526,40 @@ def _as_dask(x: da.Array | zarr.Array | NDArray) -> da.Array:
 
 def _whole_image_arrays(
     label_image: da.Array | zarr.Array,
-    intensity_image: da.Array | Sequence[zarr.Array | NDArray],
+    intensity_image: da.Array | Sequence[zarr.Array | NDArray] | None,
     normalize: bool,
-) -> tuple[da.Array, da.Array]:
+) -> tuple[da.Array, da.Array | None]:
     """The label image and the ``(y, x, c)`` intensity image as dask arrays, for
     features measured on the whole image. A sequence of zarr or numpy arrays is
     stacked with its leading dimensions flattened into channels, as
     ``nchannels`` counts them (and as :func:`_img_from_zarrs` stacks them)."""
     label_image = _as_dask(label_image)
-    if not isinstance(intensity_image, da.Array):
+    if intensity_image is None:
+        return label_image, None
+    if isinstance(intensity_image, da.Array):
+        pixels = intensity_image
+    else:
         stacks = [
             _as_dask(img).reshape((-1,) + tuple(img.shape[-2:]))
             for img in intensity_image
         ]
-        intensity_image = da.moveaxis(da.concatenate(stacks, axis=0), 0, -1)
+        pixels = da.moveaxis(da.concatenate(stacks, axis=0), 0, -1)
     if normalize:
-        intensity_image = intensity_image.map_blocks(
+        pixels = pixels.map_blocks(
             skimage.util.img_as_float,
             dtype=np.float64
-            if not np.issubdtype(intensity_image.dtype, np.floating)
-            else intensity_image.dtype,
+            if not np.issubdtype(pixels.dtype, np.floating)
+            else pixels.dtype,
         )
 
-    return label_image, intensity_image
+    return label_image, pixels
 
 
 def normalize_features(features: Iterable[str]) -> set[str]:
-    """Normalize feature names
+    """Normalize feature names: lowercase, with hyphens removed from the feature type
+    (the first token).
 
-    :param features: List of feature names.
+    :param features: Feature names.
     :return: Set of normalized feature names.
     """
     normalized_features = set()
@@ -545,13 +575,13 @@ def _create_funcs(
     features: Iterable[str],
     n_channels: int,
 ) -> tuple[list[partial], NDArray[int]]:
-    """Create feature functionss.
+    """Create feature functions.
 
     :param features: Iterable of feature names to be processed.
-    :param n_channels: Number of channels in image
+    :param n_channels: Number of channels in image.
     :return: A tuple containing:
              - list of partial functions corresponding to the provided features.
-             - set of required intensity image channel indices.
+             - sorted array of required intensity image channel indices.
     """
 
     funcs = []
@@ -565,6 +595,10 @@ def _create_funcs(
             name=feature,
             n_channels=n_channels,
         )
+        if func_name == "neighbors" and params.get("method") != "within":
+            # expand and adjacent ignore the distance (and their columns don't
+            # include it), so requests that differ only in distance are the same
+            params.pop("distance", None)
         key = [func_name]
         for param_name in params:
             if param_name not in ("c", "c1", "c2"):
@@ -619,7 +653,11 @@ def _create_funcs(
                         f = partial(features_dict[func_name], **new_params)
                         funcs.append(f)
         else:
+            seen_params: list[dict] = []
             for params in params_list:
+                if params in seen_params:  # requested more than once
+                    continue
+                seen_params.append(params)
                 f = partial(features_dict[func_name], **params)
                 funcs.append(f)
     all_required_channels = np.array(list(all_required_channels))
@@ -633,14 +671,14 @@ def _get_params(
     n_channels: int,
     extra_features: dict[str, Callable] | None = None,
 ) -> tuple[str, dict]:
-    """Create a function for the specified feature.
+    """Parse a feature name into its function name and parameters.
 
-    :param features_dict: Dictionary that maps feature name to function
-    :param name: feature name. For example, intensity_0
-    :param n_channels: Number of channels in image
-    :param extra_features: Dictionary with callable to be made part of the feature calling with
-        custom function. Must take at least regionprops with name `r`
-    :return: Tuple of name, and parameters
+    :param features_dict: Dictionary that maps feature name to function.
+    :param name: Feature name. For example, intensity_0.
+    :param n_channels: Number of channels in image.
+    :param extra_features: Additional features (name to function) to add to
+        `features_dict`. Names must not contain underscores.
+    :return: Tuple of the function name and its parameters.
     """
 
     if extra_features is not None:
