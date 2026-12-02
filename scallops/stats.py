@@ -460,9 +460,12 @@ def fixed_effects_meta_analysis_mannwhitneyu(
 ) -> tuple[float, float]:
     """Perform meta-analysis of Mann-Whitney U tests using inverse variance as weights.
 
-    :param U_statistics: List of Mann-Whitney U statistics from individual studies.
-    :param sample_sizes: List of sample sizes corresponding to each study.
-    :return: Combined p-value.
+    :param U_statistics: List of Mann-Whitney U statistics from individual studies. Each U is
+        centered on its null mean ``n1 * n2 / 2`` before the studies are combined.
+    :param sample_sizes: List of sample sizes (n1, n2) corresponding to each study.
+    :return: Tuple of the two-tailed combined p-value and the combined effect size. The effect
+        size is the weighted mean of the raw U statistics, so it is not the quantity the
+        p-value is based on.
 
     .. note::
         The function assumes that the U_statistics and sample_sizes lists have the same length.
@@ -479,10 +482,10 @@ def fixed_effects_meta_analysis_mannwhitneyu(
 
             U_statistics = [20, 25, 30]
             sample_sizes = [(50, 50), (60, 60), (70, 70)]
-            combined_p_value = fixed_effects_meta_analysis_mannwhitneyu(
+            p_value, effect_size = fixed_effects_meta_analysis_mannwhitneyu(
                 U_statistics, sample_sizes
             )
-            print(f"Combined P-value: {combined_p_value}")
+            print(f"Combined P-value: {p_value}")
     """
     assert len(U_statistics) == len(sample_sizes), (
         "Sample sizes and U-statistics should have the same length"
@@ -495,16 +498,12 @@ def fixed_effects_meta_analysis_mannwhitneyu(
         return ((n1 * n2) * (n1 + n2 + 1)) / 12
 
     # Calculate weights based on inverse variance
-    weights = [
-        1 / _compute_variance(n1, n2) if U != 0 else 0
-        for U, (n1, n2) in zip(U_statistics, sample_sizes)
-    ]
+    weights = [1 / _compute_variance(n1, n2) for n1, n2 in sample_sizes]
     # Calculate combined effect size
     combined_effect_size = np.sum(np.multiply(weights, U_statistics)) / np.sum(weights)
-    # Calculate combined standard error
-    combined_std_error = np.sqrt(1 / np.sum(weights))
-    # Calculate Z-score
-    z_score = combined_effect_size / combined_std_error
+    # Center each U on its null mean n1 * n2 / 2 before building the Z-score
+    centered = np.subtract(U_statistics, [n1 * n2 / 2 for n1, n2 in sample_sizes])
+    z_score = np.sum(np.multiply(weights, centered)) / np.sqrt(np.sum(weights))
     return 2 * norm.cdf(-abs(z_score)), combined_effect_size  # two-tailed p-value
 
 

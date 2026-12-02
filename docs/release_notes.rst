@@ -3,6 +3,9 @@ Release Notes
 *****************
 
 * Unreleased
+    * ``fixed_effects_meta_analysis_mannwhitneyu`` centers each Mann-Whitney U on its null
+      mean before combining studies, and keeps studies where U is 0. P-values from this
+      function change.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
       ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted
