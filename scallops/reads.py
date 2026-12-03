@@ -59,14 +59,14 @@ def _fit_whitelist(whitelist_barcodes: NDArray) -> tuple[NDArray, NearestNeighbo
     """Encode the whitelist and fit the nearest neighbors index used by
     :func:`_hamming_distance`.
 
-    :param whitelist_barcodes: Whitelist barcodes.
+    :param whitelist_barcodes: Whitelist barcodes (at least one).
     :return: The whitelist as a numpy object array and the fitted index.
     """
     # numpy object array (pandas >= 3 returns a string extension array from .values)
     whitelist_barcodes = np.asarray(whitelist_barcodes, dtype=object)
-    nbrs = NearestNeighbors(n_neighbors=2, algorithm="brute", metric="hamming").fit(
-        _encode_barcodes(whitelist_barcodes)
-    )
+    nbrs = NearestNeighbors(
+        n_neighbors=min(2, len(whitelist_barcodes)), algorithm="brute", metric="hamming"
+    ).fit(_encode_barcodes(whitelist_barcodes))
     return whitelist_barcodes, nbrs
 
 
@@ -81,7 +81,8 @@ def _hamming_distance(
         repeatedly with the same whitelist.
     :param read_barcodes: A numpy array of read barcodes to compare against the whitelist.
     :return: A DataFrame containing the mismatches and closest matching barcodes from
-    the whitelist.
+        the whitelist. With a single whitelist barcode there is no second closest:
+        ``mismatches2`` is the barcode length plus one and ``closest_match2`` is None.
     """
     if len(read_barcodes) == 0:
         # object dtype, as returned by _fit_whitelist
@@ -102,14 +103,21 @@ def _hamming_distance(
     distances, argmin = nbrs.kneighbors(_encode_barcodes(read_barcodes))
     # hamming distances are fractions of the length; round, since e.g.
     # 15 / 22 * 22 == 14.999... would truncate to 14
-    distances = np.rint(distances * len(whitelist_barcodes[0])).astype(int)
+    length = len(whitelist_barcodes[0])
+    distances = np.rint(distances * length).astype(int)
+    if distances.shape[1] > 1:
+        mismatches2 = distances[:, 1]
+        closest_match2 = whitelist_barcodes[argmin[:, 1]]
+    else:  # a single whitelist barcode: nothing is second closest
+        mismatches2 = np.full(len(distances), length + 1)
+        closest_match2 = np.full(len(distances), None, dtype=object)
     return pd.DataFrame(
         index=read_barcodes,
         data=dict(
             mismatches=distances[:, 0],
             closest_match=whitelist_barcodes[argmin[:, 0]],
-            mismatches2=distances[:, 1],
-            closest_match2=whitelist_barcodes[argmin[:, 1]],
+            mismatches2=mismatches2,
+            closest_match2=closest_match2,
         ),
     )
 
@@ -862,7 +870,10 @@ def correct_mismatches(
         "barcode_uncorrected": _STR_DTYPE,
     }
     # encode the whitelist and fit the index once rather than in every partition
-    whitelist_index = _fit_whitelist(barcodes["barcode"].values)
+    # unique barcodes: a duplicate would be both nearest neighbors of its reads, tying
+    # them, so they would never be corrected (barcodes truncated to the sequenced
+    # cycles can collide)
+    whitelist_index = _fit_whitelist(pd.unique(barcodes["barcode"].to_numpy()))
     if is_dask:
         meta = reads._meta.copy()
         for c, dtype in output_dtypes.items():
@@ -897,7 +908,11 @@ def _decode_max_chunk(
             base_offset = thresholded_base_index + n_bases
 
             max_spots = np.max(spots[..., channels], axis=2)  # (read, t)
-            max_spots_per_read = np.max(max_spots, axis=1)  # (read,)
+            # clip for the cutoff and the call, so a read with no positive intensity
+            # (possible after crosstalk correction) gets cutoff 0 and is not called
+            # dark in every cycle; Q uses the unclipped intensities
+            max_clipped = np.clip(max_spots, 0, None)
+            max_spots_per_read = np.max(max_clipped, axis=1)  # (read,)
             cutoff = max_spots_per_read * threshold  # (read,)
 
             # create fake 2 channel data with cutoff and max for p value
@@ -922,9 +937,9 @@ def _decode_max_chunk(
             p_thresholded_error[p_thresholded_error < min_error] = min_error
             Q_thresholded = -10 * np.log10(p_thresholded_error)
             if direction == "<":
-                base_present = max_spots < np.expand_dims(cutoff, axis=1)
+                base_present = max_clipped < np.expand_dims(cutoff, axis=1)
             else:
-                base_present = max_spots > np.expand_dims(cutoff, axis=1)
+                base_present = max_clipped > np.expand_dims(cutoff, axis=1)
             channel_calls[base_present] = base_offset
             Q[base_present] = Q_thresholded[base_present]
             bases.append(base)
@@ -1040,32 +1055,36 @@ def decode_max(
     )
 
 
-def _decode_se_chunk(
-    spots: NDArray,
-    encoding: NDArray,
-    base_labels: NDArray,
-    meta_df: pd.DataFrame,
-    offset: slice | None,
-    whitelist: list[str] | None,
-) -> pd.DataFrame:
-    """Signed-encoding chunk decoder with data-adaptive f = alpha/3.
+def _se_levels(spots: NDArray) -> tuple[NDArray, NDArray, NDArray]:
+    """Clipped intensities and each read's per-channel minimum and maximum over cycles.
 
-    For each cycle assigns the base that maximizes
-    ``score(b,t) = Σ_c (2E[b,c]-1) · (x_ct - l_c - f(h_c-l_c))``,
-    where f = alpha/3 and alpha = min_c(mean top-phi_c normalized bright cycles).
+    :param spots: ``(read, T, n_ch)`` spot intensities.
+    :return: ``(spots_c, lo, hi)``; ``lo`` and ``hi`` are ``(read, 1, n_ch)``.
+    """
+    spots_c = np.clip(spots, 0.0, None)
+    return (
+        spots_c,
+        spots_c.min(axis=1, keepdims=True),
+        spots_c.max(axis=1, keepdims=True),
+    )
 
-    :param spots: ``(read, T, n_ch)`` spot intensities (xtalk-corrected).
-    :param encoding: ``(n_bases, n_ch)`` binary encoding matrix; all-zero rows → dark bases.
-    :param base_labels: Base label array of length n_bases.
-    :param meta_df: Metadata DataFrame (index = read integer).
-    :param offset: Slice into meta_df for this chunk.
-    :param whitelist: Barcode whitelist for barcode_match column.
-    :return: DataFrame with barcode, Q, Q_mean, Q_min, optionally barcode_match.
+
+def _se_offset(spots: NDArray, encoding: NDArray) -> float:
+    """Offset ``f = alpha/3`` of the signed-encoding decoder.
+
+    ``alpha`` is the smallest, over channels that some base lights, of the mean over
+    reads of the read's brightest cycles in the channel (as many as the encoding
+    expects to be bright), after scaling each read's channel to [0, 1].
+
+    :param spots: ``(read, T, n_ch)`` spot intensities.
+    :param encoding: ``(n_bases, n_ch)`` binary encoding matrix.
+    :return: The offset; 0.5 if no channel is lit or there are no reads.
     """
     bright_fraction = encoding.sum(axis=0) / encoding.shape[0]
-    spots_c = np.clip(spots, 0.0, None)
-    lo = spots_c.min(axis=1, keepdims=True)
-    hi = spots_c.max(axis=1, keepdims=True)
+    bright_mask = bright_fraction > 0.0
+    if not bright_mask.any() or spots.shape[0] == 0:
+        return 0.5
+    spots_c, lo, hi = _se_levels(spots)
     rng = hi - lo
     x_norm = np.divide(spots_c - lo, rng, out=np.zeros_like(spots_c), where=rng > 0)
     T = spots.shape[1]
@@ -1075,9 +1094,36 @@ def _decode_se_chunk(
             continue
         k = max(1, int(np.ceil(float(phi_c) * T)))
         alpha_per_ch[c_idx] = np.sort(x_norm[:, :, c_idx], axis=1)[:, -k:].mean()
-    bright_mask = bright_fraction > 0.0
-    f = float(alpha_per_ch[bright_mask].min()) / 3.0 if bright_mask.any() else 0.5
-    log_bp = (spots_c - (lo + f * (hi - lo))) @ (2 * encoding - 1).T
+    return float(alpha_per_ch[bright_mask].min()) / 3.0
+
+
+def _decode_se_chunk(
+    spots: NDArray,
+    encoding: NDArray,
+    base_labels: NDArray,
+    f_offset: float,
+    meta_df: pd.DataFrame,
+    offset: slice | None,
+    whitelist: list[str] | None,
+) -> pd.DataFrame:
+    """Signed-encoding chunk decoder.
+
+    For each cycle assigns the base that maximizes
+    ``score(b,t) = Σ_c (2E[b,c]-1) · (x_ct - l_c - f(h_c-l_c))``, with
+    ``f = f_offset``.
+
+    :param spots: ``(read, T, n_ch)`` spot intensities (xtalk-corrected).
+    :param encoding: ``(n_bases, n_ch)`` binary encoding matrix; all-zero rows → dark bases.
+    :param base_labels: Base label array of length n_bases.
+    :param f_offset: Offset from :func:`_se_offset`, estimated once for all chunks so calls
+        do not depend on chunking.
+    :param meta_df: Metadata DataFrame (index = read integer).
+    :param offset: Slice into meta_df for this chunk.
+    :param whitelist: Barcode whitelist for barcode_match column.
+    :return: DataFrame with barcode, Q, Q_mean, Q_min, optionally barcode_match.
+    """
+    spots_c, lo, hi = _se_levels(spots)
+    log_bp = (spots_c - (lo + f_offset * (hi - lo))) @ (2 * encoding - 1).T
     bp = softmax(log_bp, axis=-1)
     p_best = np.clip(bp.max(axis=2), 1e-6, 1 - 1e-6)
     Q = -10 * np.log10(1 - p_best)
@@ -1104,6 +1150,8 @@ def decode_se(
     encoding: NDArray | None = None,
     base_labels: list[str] | NDArray | None = None,
     dark_bases: list[str] | None = None,
+    n_reads: int = 500_000,
+    seed: int = 0,
 ) -> pd.DataFrame | dd.DataFrame:
     """Call reads using the signed-encoding (SE) decoder with data-adaptive f = alpha/3.
 
@@ -1120,20 +1168,14 @@ def decode_se(
     :param base_labels: Ordered base labels of length n_bases, required with ``encoding``.
     :param dark_bases: Shorthand for 1:1 channel→base chemistry with named dark bases.
         Builds the encoding via :func:`make_encoding`.
+    :param n_reads: The offset ``f`` is estimated once, from all reads or, if there
+        are more, a random sample of this many, so calls do not depend on how the
+        reads are chunked.
+    :param seed: Seed for sampling the reads that estimate ``f``.
     :return: DataFrame with columns ``barcode``, ``Q``, ``Q_mean``, ``Q_min``, and
         optionally ``barcode_match``.
     """
-    if encoding is None and dark_bases is not None:
-        encoding, base_labels = make_encoding(
-            channel_bases=list(spots.c.values), dark_bases=dark_bases
-        )
-    if encoding is None:
-        n_ch = len(spots.c.values)
-        encoding = np.eye(n_ch, dtype=float)
-        base_labels = np.array(list(spots.c.values))
-
-    encoding = np.asarray(encoding, dtype=float)
-    base_labels = np.asarray(base_labels)
+    encoding, base_labels = _resolve_encoding(spots, encoding, base_labels, dark_bases)
     dark_rows = np.where(encoding.sum(axis=1) == 0)[0]
     if len(dark_rows) > 1:
         raise ValueError(
@@ -1141,12 +1183,19 @@ def decode_se(
             f"{list(base_labels[dark_rows])}: dark bases have no signal and "
             "cannot be told apart"
         )
+    sample = spots.data
+    if sample.shape[0] > n_reads:
+        rng = np.random.default_rng(seed)
+        sample = sample[np.sort(rng.choice(sample.shape[0], n_reads, replace=False))]
+    if isinstance(sample, da.Array):
+        sample = sample.compute()
     return _decode(
         spots=spots,
         barcodes=barcodes,
         f=_decode_se_chunk,
         encoding=encoding,
         base_labels=base_labels,
+        f_offset=_se_offset(np.asarray(sample), encoding),
     )
 
 
@@ -3722,6 +3771,33 @@ class _OneMismatchIndex:
             n_within += self._count(self.masked[k], self._keys(codes, k))
         # an exact match matches every mask
         return n_within - (self.length - 1) * n_exact
+
+    def sole_neighbor(self, codes: NDArray) -> NDArray:
+        """For each query, the index of the only indexed barcode exactly one
+        mismatch from it, or -1 if there is none or more than one.
+
+        For a query equal to no indexed barcode, this is the barcode one-mismatch
+        correction (:func:`correct_mismatches` with ``n_mismatches=1`` and
+        ``delta_mismatches=1``) corrects it to.  Queries equal to an indexed barcode
+        are not meaningful here; look them up exactly first.
+
+        :param codes: ``(query, position)`` codes from :func:`_encode_alphabet`, with
+            the alphabet of the index.
+        :return: Integer array of indices into the indexed barcodes.
+        """
+        result = np.full(len(codes), -1, dtype=np.int64)
+        n_hits = np.zeros(len(codes), dtype=np.int64)
+        for k in range(self.length):
+            uniq, start, cnt = self.masked[k]
+            if len(uniq) == 0:
+                continue
+            q = self._keys(codes, k)
+            i = np.minimum(np.searchsorted(uniq, q), len(uniq) - 1)
+            hit = uniq[i] == q
+            n_hits += np.where(hit, cnt[i], 0)
+            result[hit] = self.order[k][start[i[hit]]]
+        result[n_hits != 1] = -1
+        return result
 
     @staticmethod
     def _group_pairs(
