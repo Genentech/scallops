@@ -120,6 +120,17 @@ def _read_chunk_size(value: str) -> int | str:
         ) from None
 
 
+def _encoding_entry(value: str) -> tuple[str, tuple[int, ...]]:
+    """Parse one ``--encoding`` entry, ``BASE=bits`` (e.g. ``A=11``)."""
+    base, sep, bits = value.partition("=")
+    if sep == "" or len(base) != 1 or bits == "" or set(bits) - {"0", "1"}:
+        raise argparse.ArgumentTypeError(
+            "must be BASE=bits with a single-character base and one 0 or 1 per "
+            f"channel (e.g. A=11), got {value!r}"
+        )
+    return base, tuple(int(b) for b in bits)
+
+
 def _create_reads_parser(subparsers, default_help):
     """Creates the parser for the reads command.
 
@@ -151,6 +162,34 @@ def _create_reads_parser(subparsers, default_help):
     barcodes_arg(required)
     output_dir_arg(required)
 
+    parser.add_argument(
+        "--decoder",
+        default="max",
+        choices=["max", "em", "polar", "se"],
+        help="Base calling method: `max` assigns the brightest channel, `em` fits a "
+        "mixture model, `polar` uses polar-coordinate classification, and `se` uses "
+        "the signed-encoding decoder.",
+    )
+    parser.add_argument(
+        "--encoding",
+        nargs="+",
+        type=_encoding_entry,
+        help="Channels each base fires, as one `BASE=bits` entry per base with one bit "
+        "per channel in channel order. For example `A=11 C=10 T=01 G=00` for 2-color "
+        "chemistry or `A=100 T=010 C=001 G=000` for 3-color NIS-seq. At most one base "
+        "may fire no channel. `--bases` then only labels the channels. Without "
+        "`--encoding`, each channel is the base given in `--bases`. Bases that fire "
+        "several channels need `--decoder em`, `se`, or `polar` (2 channels only), "
+        "and turn off crosstalk correction.",
+    )
+    parser.add_argument(
+        "--dark-base-threshold",
+        type=float,
+        default=0.2,
+        help="For `--decoder max` only: call the base that fires no channel in a cycle "
+        "when every channel is below this fraction of the spot's maximum intensity "
+        "across all cycles.",
+    )
     parser.add_argument(
         "--read-quality-filter",
         type=float,

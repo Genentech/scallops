@@ -175,7 +175,14 @@ barcodes, assign barcodes to labels, and join the result with phenotype tables.
     scallops.reads.barcode_n_unique_bases
     scallops.reads.barcode_to_prefix
     scallops.reads.correct_mismatches
+    scallops.reads.decode_em
+    scallops.reads.decode_max
+    scallops.reads.decode_polar
+    scallops.reads.decode_se
+    scallops.reads.fit_base_mixture
+    scallops.reads.longest_homopolymer_run
     scallops.reads.make_decoy_barcodes
+    scallops.reads.make_encoding
     scallops.reads.merge_sbs_phenotype
 
 Quality Control

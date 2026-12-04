@@ -3,6 +3,17 @@ Release Notes
 *****************
 
 * Unreleased
+    * ``scallops pooled-sbs reads`` has a ``--decoder`` option to choose the base caller:
+      ``max`` (default, as before; ``decode_max``), ``em`` (``decode_em``), ``polar``
+      (``decode_polar``), or ``se`` (``decode_se``).
+      ``--encoding`` gives the channels each base fires, one bit per channel, so the
+      command can decode 2-color data (``--encoding A=11 C=10 T=01 G=00``) and data with
+      a base that fires no channel, such as 3-color NIS-seq
+      (``--encoding A=100 T=010 C=001 G=000``). Bases that fire several channels need
+      ``--decoder em``, ``se``, or ``polar`` and turn off crosstalk correction. With
+      ``--decoder max``, a cycle is called as the base that fires no channel when every
+      channel is below ``--dark-base-threshold`` (default 0.2) times the spot's maximum
+      intensity.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
       ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted
