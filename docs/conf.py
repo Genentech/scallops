@@ -67,12 +67,6 @@ html_theme = "furo"
 html_static_path = ["_static"]
 
 
-# Add custom CSS files
-# html_css_files = [
-#     "css/custom.css",
-# ]
-
-
 def skip_private_members(app, what, name, obj, skip, options):
     if name.startswith("_"):
         return True  # Skip this member
