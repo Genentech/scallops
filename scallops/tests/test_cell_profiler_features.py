@@ -23,10 +23,7 @@ from cp_measure.multimask.measureobjectneighbors import (
 import scallops.features.dask_neighbors as dn
 from scallops.__main__ import main as scallops_main
 from scallops.experiment.elements import Experiment
-from scallops.features.cp_measure_wrapper import (
-    cp_size_shape,
-    cp_texture,
-)
+from scallops.features.cp_measure_wrapper import cp_size_shape
 from scallops.features.dask_neighbors import (
     _halos_from_boxes,
     _nearest_labels,
@@ -35,7 +32,6 @@ from scallops.features.dask_neighbors import (
 )
 from scallops.features.find_objects import find_objects
 from scallops.features.generate import label_features
-from scallops.features.texture import haralick
 from scallops.segmentation.util import relabel_sequential
 
 _NEIGHBOR_METHODS = [(D_EXPAND, 5), (D_WITHIN, 3), (D_WITHIN, 7), (D_ADJACENT, 5)]
@@ -527,36 +523,45 @@ def test_neighbors_label_features_distances(experiment_c_A1_102_cells):
 
 @pytest.mark.features
 def test_haralick_features(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
+    """The ``haralick`` feature is cp_measure's texture (numba backend), measured
+    per block by label_features: same columns as cp_measure's NumPy texture on the
+    whole image, and values equal up to rounding, at the default and another scale."""
+    from cp_measure.core.measuretexture import get_texture as numpy_texture
+    from skimage.util import img_as_float
+
+    from scallops.features.cp_measure_wrapper import _texture_rename
+
     label_image = experiment_c_A1_102_cells.squeeze().data
     intensity_image = (
         experiment_c_A1_102_pheno.isel(t=0, z=0).transpose(*("y", "x", "c")).data
     )
-    unique_labels = np.unique(label_image)
-    unique_labels = unique_labels[unique_labels > 0]
+    label_image_dask = da.from_array(label_image, chunks=(200, 200))
+    intensity_image_dask = da.from_array(intensity_image, chunks=(200, 200, 1))
+    objects_df = find_objects(label_image_dask).compute()
     channel_names = ["c0", "c1"]
-
-    features_scallops = haralick(
-        c=[0, 1],
-        channel_names=channel_names,
-        unique_labels=unique_labels,
-        label_image=label_image,
-        intensity_image=intensity_image,
+    df = (
+        label_features(
+            objects_df=objects_df,
+            label_image=label_image_dask,
+            features=["haralick_0,1", "haralick_1_5"],
+            intensity_image=intensity_image_dask,
+            channel_names={0: "c0", 1: "c1"},
+        )
+        .compute()
+        .sort_index()
     )
-
-    features_cp = cp_texture(
-        c=[0, 1],
-        channel_names=channel_names,
-        unique_labels=None,
-        label_image=relabel_sequential(label_image),
-        intensity_image=intensity_image,
-    )
-    assert len(features_cp) == len(features_scallops)
-    for key in features_cp:
-        np.testing.assert_array_equal(
-            features_cp[key],
-            features_scallops[key],
-            err_msg=key,
-            strict=True,
+    dense = relabel_sequential(label_image)
+    expected = {}
+    for c, scale in ((0, 3), (1, 3), (1, 5)):
+        values = numpy_texture(
+            dense, img_as_float(intensity_image[..., c]), scale=scale
+        )
+        for key, v in values.items():
+            expected[_texture_rename(key, channel_names, c)] = v
+    assert set(df.columns) == set(expected)
+    for key, want in expected.items():
+        np.testing.assert_allclose(
+            df[key].to_numpy(), want, rtol=1e-12, atol=1e-13, err_msg=key
         )
 
 
@@ -641,12 +646,12 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
                 atol=atol,
             )
         else:
-            np.testing.assert_array_equal(
-                np.asarray(features_cp_size_shape[key]),
-                features_scallops[key].to_numpy(),
-                err_msg=key,
-                strict=True,
-            )
+            # numba's summation order depends on the crop: per-block values
+            # can differ from the whole image's in the last bit.
+            want = np.asarray(features_cp_size_shape[key])
+            got = features_scallops[key].to_numpy()
+            assert got.dtype == want.dtype, key
+            np.testing.assert_allclose(want, got, rtol=1e-12, atol=0, err_msg=key)
     # Measured on the whole image; values differ only in summation order.
     features_cp_granularity = get_granularity(
         relabel_sequential(label_image),

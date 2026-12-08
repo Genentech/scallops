@@ -370,13 +370,14 @@ def _active_client():
     return client if dask.base.get_scheduler() == client.get else None
 
 
-def _persist_all(xs) -> list:
+def _persist_all(xs, **kwargs) -> list:
     """Persist the collections ``xs`` and wait until they are computed. On a
     ``distributed`` client ``persist`` returns before computing, and a graph
     that refers to persisted data only by key loses it once the persisted
     object is dropped ("lost dependencies"), so intermediates must stay
-    referenced until this returns."""
-    out = list(dask.persist(*xs))
+    referenced until this returns. ``kwargs`` go to :func:`dask.persist`
+    (e.g. ``optimize_graph=False``)."""
+    out = list(dask.persist(*xs, **kwargs))
     if _active_client() is not None:  # local schedulers compute in persist
         from distributed import wait
 

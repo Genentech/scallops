@@ -335,7 +335,15 @@ def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
                 cp_feature = "MajorAxisLength"
             elif cp_feature == "AxisMinorLength":
                 cp_feature = "MinorAxisLength"
-            if region_props_features[j] in tolerance:
+            if region_props_features[j] in ("perimeter", "solidity"):
+                # cp_measure's numba backend: equal up to rounding
+                np.testing.assert_allclose(
+                    r[region_props_features[j]],
+                    test_df[f"AreaShape_{cp_feature}"].values[i],
+                    rtol=1e-12,
+                    err_msg=f"{region_props_features[j]}",
+                )
+            elif region_props_features[j] in tolerance:
                 np.testing.assert_allclose(
                     r[region_props_features[j]],
                     test_df[f"AreaShape_{cp_feature}"].values[i],

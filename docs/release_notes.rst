@@ -15,6 +15,14 @@ Release Notes
       of on each batch of objects, so its values change: the subsampling, background and
       reconstruction depend on the whole image.
     * ``scallops find-objects is faster on large label images.
+    * The features (``intensity``, ``intensitydistribution``,
+      ``intensitydistributionzernike``, ``sizeshape``, ``colocalization``) use cp-measure's
+      numba backends, 1.4x to 70x faster per block depending on the feature. Values equal
+      the NumPy backend's up to rounding (relative differences below 1e-9).
+    * The ``haralick`` feature is computed with cp-measure's texture (numba backend) instead
+      of scallops' own implementation (built on mahotas). Columns are unchanged and values
+      equal the previous ones up to rounding. Its optional parameters are ``scale`` and
+      ``gray_levels``.
     * The ``neighbors`` feature is also measured on the whole image, so its values equal cp-measure's on the whole
       image, whatever the chunks (before, each batch of objects was measured on a crop padded by 100 pixels).
     * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as
