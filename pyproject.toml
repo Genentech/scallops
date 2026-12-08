@@ -57,6 +57,7 @@ dependencies = [
     "mahotas",
     "matplotlib",
     "natsort",
+    "numba>=0.59",
     "numcodecs",
     "numpy",
     "ome-zarr",

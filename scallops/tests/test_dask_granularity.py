@@ -68,18 +68,12 @@ def max_diff(ref: dict, df, suffix: str = "") -> float:
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(params=["threads", "threads-no-numba", "distributed"])
-def run(request, monkeypatch):
+@pytest.fixture(params=["threads", "distributed"])
+def run(request):
     if request.param == "distributed":
         request.getfixturevalue("cluster_client")
         scheduler = None  # the client is the default scheduler
     else:
-        if request.param == "threads-no-numba":
-            if dg.numba is None:
-                pytest.skip("numba is not installed: the default run covers it")
-            monkeypatch.setattr(dg, "numba", None)
-        elif dg.numba is None:
-            pytest.skip("numba is not installed: the no-numba run covers it")
         scheduler = "threads"
 
     def call(*args, **kwargs):
@@ -235,7 +229,7 @@ def serpentine(shape):
 
 
 @pytest.mark.parametrize("grouping", ["groups", "one-block"])
-@pytest.mark.parametrize("backend", ["threads", "threads-no-numba", "distributed"])
+@pytest.mark.parametrize("backend", ["threads", "distributed"])
 def test_reconstruction_serpentine(backend, grouping, monkeypatch, request):
     """Exact reconstruction when one flood crosses block edges 125 times, for
     two independent arrays that share rounds (the serpentine and its
@@ -246,10 +240,6 @@ def test_reconstruction_serpentine(backend, grouping, monkeypatch, request):
     round settles single blocks."""
     if backend == "distributed":
         request.getfixturevalue("cluster_client")
-    elif backend == "threads-no-numba":
-        if dg.numba is None:
-            pytest.skip("numba is not installed: the threads run covers it")
-        monkeypatch.setattr(dg, "numba", None)
     shape, chunk = (48, 48), 8
     if grouping == "one-block":
         monkeypatch.setattr(dg, "_GROUP_MAX_SIDE", chunk)
@@ -292,11 +282,8 @@ def test_reconstruction_serpentine(backend, grouping, monkeypatch, request):
 
 def test_group_settling_matches_full_reconstruction():
     """Settling a group from its blocks' edges gives the full reconstruction,
-    whether few pixels change (the queue finishes) or many (its cap switches
-    to the full reconstruction), on random scenes with floods crossing every
-    edge."""
-    if dg.numba is None:
-        pytest.skip("needs numba")
+    whether few pixels change or many (the heap flood covers most of the
+    group), on random scenes with floods crossing every edge."""
     rng = np.random.default_rng(19)
     for trial in range(20):
         heights, widths = [7, 9, 6], [8, 5, 10]
@@ -324,7 +311,7 @@ def test_group_settling_matches_full_reconstruction():
         if trial % 2:
             # Nearly settled, as in most later rounds: every block but the
             # centre one already holds its final values, so few pixels change
-            # and the queue finishes without the full reconstruction.
+            # and the heap flood touches little beyond the centre block.
             for k in range(9):
                 if k != 4:
                     i, j = divmod(k, 3)
@@ -338,19 +325,9 @@ def test_group_settling_matches_full_reconstruction():
         assert flags == ([False] * 3, [False] * 3, [False] * 3, [False] * 3)
 
 
-def test_group_settling_falls_back_when_most_pixels_change(monkeypatch):
-    """One bright seed under a high mask floods the whole group from one block:
-    the queue stops at its cap and the full reconstruction finishes, exactly."""
-    if dg.numba is None:
-        pytest.skip("needs numba")
-    finished = []
-    real = dg._flood_from
-
-    def recording(S, M, starts, max_pops):
-        finished.append(real(S, M, starts, max_pops))
-        return finished[-1]
-
-    monkeypatch.setattr(dg, "_flood_from", recording)
+def test_group_settling_floods_the_whole_group():
+    """One bright seed under a high mask floods the whole group from one block
+    (every pixel changes), exactly."""
     rng = np.random.default_rng(20)
     heights, widths = [30, 30, 30], [30, 30, 30]
     M = 0.5 + 0.5 * rng.random((90, 90))
@@ -366,7 +343,29 @@ def test_group_settling_falls_back_when_most_pixels_change(monkeypatch):
     *out, _ = dg._rec_group(heights, widths, (None, None, None, None), *blocks, *masks)
     want = dg.skimage.morphology.reconstruction(S, M, footprint=dg._CROSS)
     np.testing.assert_array_equal(np.block([out[0:3], out[3:6], out[6:9]]), want)
-    assert finished == [False]
+
+
+def test_flood_from_matches_full_reconstruction():
+    """The max-heap flood, started at pixels where a local fixed point meets
+    new values, equals the full reconstruction, including floods that reach a
+    pixel along several paths with different values (where a FIFO queue
+    raises it repeatedly)."""
+    rng = np.random.default_rng(22)
+    for trial in range(20):
+        M = ndi.gaussian_filter(rng.random((64, 80)), 2)
+        M[rng.random(M.shape) < 0.3] = 0  # walls, so floods wind
+        S = np.where(rng.random(M.shape) < 0.01, M, 0.0)
+        want = dg.skimage.morphology.reconstruction(S, M, footprint=dg._CROSS)
+        # Settle each half alone (a fixed point under a zero halo), then flood
+        # from the pixels on both sides of the cut.
+        got = S.copy()
+        for cols in (slice(0, 40), slice(40, 80)):
+            got[:, cols] = dg.skimage.morphology.reconstruction(
+                S[:, cols], M[:, cols], footprint=dg._CROSS
+            )
+        starts = np.r_[np.arange(64) * 80 + 39, np.arange(64) * 80 + 40]
+        dg._flood_from(got, M, starts)
+        np.testing.assert_array_equal(got, want, err_msg=f"trial {trial}")
 
 
 @pytest.mark.parametrize(
@@ -718,9 +717,9 @@ def test_integer_pixels_match_numpy(run, dtype):
 
 
 def test_default_chunk_matches_numpy():
-    """The default grid chunk (1024) on a grid of several blocks, as in
-    production: without subsampling, a 2100 x 2200 image is a 3 x 3 grid of
-    blocks, with short last blocks on both axes."""
+    """The default grid chunk (1536) on a grid of several blocks, as in
+    production: without subsampling, a 2100 x 2200 image is a 2 x 2 grid of
+    blocks (one group in later rounds), with short last blocks on both axes."""
     mask, px = scene((2100, 2200), seed=21)
     params = {
         "subsample_size": 1.0,
@@ -878,7 +877,6 @@ def test_partitions(small, monkeypatch):
         pd.testing.assert_frame_equal(df.loc[4:6].compute(), full.loc[4:6])
 
 
-@pytest.mark.skipif(dg.numba is None, reason="needs numba")
 @pytest.mark.parametrize("dtype", [np.int32, np.uint64])
 @pytest.mark.parametrize(
     "orig, new, span_rows, span_cols",
@@ -950,9 +948,9 @@ def test_readback_skips_blocks_without_objects(monkeypatch):
     applied = []
     real = dg._apply_readback
 
-    def counting(readback, *pieces):
+    def counting(readback, *args):
         applied.append(readback[1].shape[0])  # (labels, operator)
-        return real(readback, *pieces)
+        return real(readback, *args)
 
     monkeypatch.setattr(dg, "_apply_readback", counting)
     df = threads(
@@ -1059,6 +1057,47 @@ def test_partitions_receive_only_their_labels(monkeypatch):
     assert sum(received) == 2 * pairs  # two steps
     dense, _, _ = relabel_sequential(scattered)
     assert max_diff(gran_np(dense, px, granular_spectrum_length=2), df) < TOL
+
+
+def test_join_piece_matches_slicing():
+    """A readback piece joined from the grid blocks it lies on equals the
+    grid sliced whole, for pieces within one block and across several."""
+    rng = np.random.default_rng(3)
+    grid = rng.random((50, 61))
+    chunks = ((16, 16, 18), (20, 20, 21))
+    blocks = da.from_array(grid, chunks=chunks).to_delayed()
+    for _ in range(50):
+        r_lo, c_lo = int(rng.integers(0, 49)), int(rng.integers(0, 60))
+        r_hi = int(rng.integers(r_lo + 1, 51))
+        c_hi = int(rng.integers(c_lo + 1, 62))
+        span = dg.Span(0, 1, 0, 1, r_lo, r_hi, c_lo, c_hi)
+        (layout,) = dg._piece_layouts([span], chunks)
+        parts = dask.compute(*dg._grid_blocks([blocks], layout))
+        np.testing.assert_array_equal(
+            dg._join_piece(layout, parts), grid[r_lo:r_hi, c_lo:c_hi]
+        )
+
+
+def test_partitions_follow_the_blocks():
+    """Partitions hold objects in the order they first appear in the blocks,
+    so with scattered labels a block still holds labels of few partitions
+    (not of every one), and each object is in exactly one partition."""
+    rng = np.random.default_rng(1)
+    labels = np.arange(1, 1001)
+    scattered = rng.permutation(labels)
+    block_ids = [np.sort(scattered[a : a + 50]) for a in range(0, 1000, 50)]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dg, "_ROWS_PER_PARTITION", 100)
+        with dask.config.set(scheduler="threads"):
+            parts = dg._plan_partitions(labels, block_ids)
+    assert max(len(ps) for ps in parts.of_block) == 1
+    np.testing.assert_array_equal(np.sort(np.concatenate(parts.local)), labels)
+    assert parts.reorder
+    assert parts.divisions == tuple(range(1, 1001, 100)) + (1000,)
+    for k, ids in enumerate(block_ids):
+        (p,) = parts.of_block[k]
+        assert np.isin(ids, parts.local[p]).all()
+        assert k in parts.blocks[p]
 
 
 @pytest.mark.parametrize("source", [dg._AVAILABLE, "2 workers"])

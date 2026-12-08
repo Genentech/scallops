@@ -53,6 +53,7 @@ from scallops.io import (
     pluralize,
     read_anndata,
 )
+from scallops.utils import _cpu_count
 
 logger = _get_cli_logger()
 
@@ -434,6 +435,33 @@ def single_feature(
     return []
 
 
+def _default_threads_per_worker(features: Iterable[str]) -> int:
+    """Threads per worker of the default local cluster: the largest divisor of
+    the CPU count that is at most the most any requested feature asks for, so
+    the workers use every CPU (e.g. 6 threads per worker, not 8, on 12 CPUs).
+    ``granularity`` is measured on the
+    whole image, in rounds whose tasks share large grid blocks, so it uses few
+    workers with many threads (8): fewer, larger workers move fewer blocks
+    between processes and each holds a larger share of memory. ``sizeshape`` and
+    ``intensitydistributionzernike`` use 4, ``correlationpearsonbox`` 2, and
+    other features 1.
+
+    :param features: Requested feature names.
+    :return: Threads per worker.
+    """
+    threads = 1
+    for feature in normalize_features(features):
+        kind = feature.split("_")[0]
+        if kind == "granularity":
+            threads = max(threads, 8)
+        elif kind in ("sizeshape", "intensitydistributionzernike"):
+            threads = max(threads, 4)
+        elif kind.startswith("correlationpearsonbox"):
+            threads = max(threads, 2)
+    cpus = max(1, _cpu_count())
+    return max(d for d in range(1, min(threads, cpus) + 1) if cpus % d == 0)
+
+
 def run_pipeline_compute_features(arguments: argparse.Namespace) -> None:
     """Run the pipeline to compute features for images.
 
@@ -479,16 +507,8 @@ def run_pipeline_compute_features(arguments: argparse.Namespace) -> None:
     if features_plot is None:
         features_plot = []
     if dask_server_url is None and arguments.dask_cluster is None:
-        threads_per_worker = 1
-        if "sizeshape" in unique_features:
-            threads_per_worker = 4
-        else:
-            for feature in unique_features:
-                if feature.startswith("correlationpearsonbox"):
-                    threads_per_worker = 2
-                    break
         dask_cluster_parameters = _dask_workers_threads(
-            threads_per_worker=threads_per_worker
+            threads_per_worker=_default_threads_per_worker(unique_features)
         )
 
     objects_dir_sep = None

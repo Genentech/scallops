@@ -30,10 +30,12 @@ CellProfiler Features
     #. moment: Maximum zernike moment (default 9)
 
 * `haralick <https://cellprofiler-manual.s3.amazonaws.com/CellProfiler-4.2.8/modules/measurement.html#measuretexture>`_
-    Measures the degree and nature of textures within objects to quantify their roughness and smoothness. Parameters:
+    Measures the degree and nature of textures within objects to quantify their roughness and smoothness,
+    with cp-measure's texture (CellProfiler's MeasureTexture). Parameters:
 
     #. c: Channel index.
     #. scale: Number of pixels included in gray-level co-occurence matrix (Default 3).
+    #. gray_levels: Number of gray levels the image is quantized to (Default 256).
 
 
 * `sizeshape <https://cellprofiler-manual.s3.amazonaws.com/CellProfiler-4.2.8/modules/measurement.html#measureobjectsizeshape>`_
