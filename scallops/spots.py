@@ -12,7 +12,7 @@ import logging
 import os
 import random
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from numbers import Number
 from typing import Any, Literal
 
@@ -29,10 +29,22 @@ from dask_image.ndfilters._gaussian import _get_border, _get_sigmas
 from numpy.typing import NDArray
 from scipy import ndimage as ndi
 from scipy.spatial import KDTree
+from scipy.special import logsumexp
+from scipy.stats import nbinom, poisson
+from sklearn.isotonic import IsotonicRegression
 
 from scallops.envir import SCALLOPS_IMAGE_SCALE
 from scallops.features.spots import _download_ufish_model, _load_ufish_model
-from scallops.reads import decode_max, filter_low_complexity_reads
+from scallops.reads import (
+    _barcode_alphabet,
+    _encode_alphabet,
+    _fit_whitelist,
+    _hamming_distance,
+    _OneMismatchIndex,
+    decode_max,
+    filter_low_complexity_reads,
+    make_decoy_barcodes,
+)
 
 logger = logging.getLogger("scallops")
 
@@ -237,6 +249,1186 @@ def _peak_thresholds_from_reads(
             "f0.5": f05,
         }
     )
+
+
+def _fit_matcher(
+    barcodes: NDArray, n_mismatches: int, delta_mismatches: int, fast: bool = True
+) -> tuple[NDArray, Any]:
+    """Index for :func:`_match_indices`.
+
+    :param barcodes: Barcodes to match.
+    :param n_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :param delta_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :param fast: With ``n_mismatches=1`` and ``delta_mismatches=1``, use a
+        one-mismatch index (sorted lookups, same results) instead of a brute-force
+        nearest-neighbor search.
+    :return: The barcodes and their matcher: None (exact matching only), a
+        :class:`~scallops.reads._OneMismatchIndex` with its alphabet, or the
+        nearest neighbors index from :func:`~scallops.reads._fit_whitelist`.
+    """
+    barcodes = np.asarray(barcodes, dtype=object)
+    if n_mismatches == 0 or len(barcodes) == 0:
+        return barcodes, None
+    if fast and n_mismatches == 1 and delta_mismatches == 1:
+        # every base that occurs in reads but not in the barcodes is encoded alike,
+        # which cannot make a read match a barcode at that position
+        alphabet = _barcode_alphabet(barcodes)
+        return barcodes, (
+            _OneMismatchIndex(_encode_alphabet(barcodes, alphabet), alphabet),
+            alphabet,
+        )
+    return _fit_whitelist(barcodes)
+
+
+def _match_indices(
+    called: NDArray,
+    index: tuple[NDArray, Any],
+    positions: pd.Index,
+    n_mismatches: int,
+    delta_mismatches: int,
+) -> tuple[NDArray, NDArray]:
+    """Position in `positions` of the barcode each called barcode matches, after
+    mismatch correction (as :func:`~scallops.reads.correct_mismatches`), or -1.
+
+    :param called: Unique called barcodes.
+    :param index: From :func:`_fit_matcher`.
+    :param positions: Barcodes whose positions are returned; a superset of the
+        barcodes to match.
+    :param n_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :param delta_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :return: The positions (integer array), and whether each called barcode is within
+        `n_mismatches` of a barcode but matches none (for example a tie between two
+        barcodes, which is not corrected).
+    """
+    barcodes, matcher = index
+    # exact matches; hashed lookup, since np.isin on object arrays loops elementwise
+    result = positions.get_indexer(called)
+    result[~pd.Index(called).isin(barcodes)] = -1
+    near = np.zeros(len(called), dtype=bool)
+    if matcher is None or len(called) == 0:
+        return result, near
+    if isinstance(matcher, tuple) and isinstance(matcher[0], _OneMismatchIndex):
+        one_index, alphabet = matcher
+        other = result < 0
+        if not other.any():  # every barcode matches exactly
+            return result, near
+        codes = _encode_alphabet(called[other], alphabet)
+        if codes.shape[1] != one_index.length:
+            raise ValueError(
+                f"Length of barcodes ({one_index.length}) != length of reads "
+                f"({codes.shape[1]})."
+            )
+        neighbor = one_index.sole_neighbor(codes)
+        corrected = np.full(len(neighbor), -1, dtype=result.dtype)
+        found = neighbor >= 0
+        corrected[found] = positions.get_indexer(barcodes[neighbor[found]])
+        result[other] = corrected
+        near[other] = ~found & (one_index.count_within(codes) > 0)
+        return result, near
+    hd = _hamming_distance((barcodes, matcher), called)
+    m = hd["mismatches"].to_numpy()
+    ok = (m == 0) | (
+        (m <= n_mismatches) & (hd["mismatches2"].to_numpy() - m >= delta_mismatches)
+    )
+    result = positions.get_indexer(hd["closest_match"].to_numpy())
+    result[~ok] = -1
+    return result, ~ok & (m <= n_mismatches)
+
+
+# pseudo reads per position pulling a threshold's junk base frequencies toward those
+# of all junk reads
+_COMPOSITION_PRIOR_READS = 100
+# thresholds per bin of peak in which the false match scaling is computed
+_RATIO_BIN_THRESHOLDS = 10
+# groups of library matches, by peak, for the fit of the local false match rate
+_LOCAL_RATE_GROUPS = 1000
+# default decoys per library barcode without mismatch correction
+_DECOYS_PER_BARCODE = 10
+
+
+def _capture_mask(
+    codes: NDArray, own_index: _OneMismatchIndex, library_index: Any = None
+) -> tuple[NDArray, NDArray]:
+    """Which one-mismatch neighbors of each barcode one-mismatch correction
+    (``delta_mismatches=1``) assigns to it.
+
+    A neighbor is assigned to a barcode when no other barcode of `own_index` is within
+    one mismatch of it, and, with `library_index`, no library barcode is either (as
+    for decoys, whose reads near the library are left to it).
+
+    :param codes: ``(barcode, position)`` codes (1 to A) of the barcodes of
+        `own_index`.
+    :param own_index: Index of the barcodes.
+    :param library_index: Index of the library, for decoys.
+    :return: Boolean ``(barcode, position, letter)`` array, True where the neighbor
+        with letter ``letter + 1`` at ``position`` is assigned to the barcode (False
+        for the barcode's own letters); and, for counting each sequence near the
+        barcodes once, the share of each neighbor to attribute to the barcode: one
+        over the number of barcodes within one mismatch of it, or 0 for neighbors
+        that are barcodes themselves.
+    """
+    n_alphabet = own_index.n_alphabet
+    mask = np.zeros(codes.shape + (n_alphabet,), dtype=bool)
+    share = np.zeros(codes.shape + (n_alphabet,))
+    for j in range(codes.shape[1]):
+        for step in range(1, n_alphabet):
+            letter = (codes[:, j].astype(np.int64) - 1 + step) % n_alphabet
+            neighbor = codes.copy()
+            neighbor[:, j] = letter + 1
+            n_within = own_index.count_within(neighbor)  # the barcode included
+            is_barcode = own_index._count(own_index.exact, own_index._keys(neighbor))
+            rows = np.arange(len(codes))
+            share[rows, j, letter] = np.where(is_barcode > 0, 0.0, 1.0 / n_within)
+            ok = n_within == 1  # only the barcode itself
+            if library_index is not None:
+                ok &= library_index.count_within(neighbor) == 0
+            mask[rows[ok], j, letter[ok]] = True
+    return mask, share
+
+
+def _excluded_composition(
+    codes: NDArray, share: NDArray | None, freq: NDArray
+) -> NDArray:
+    """Expected base counts, per junk read, of the junk reads that match the library
+    or lie near it (and so are not junk candidates), with bases drawn independently
+    per position from `freq`.
+
+    :param codes: ``(barcode, position)`` library codes (1 to A).
+    :param share: From :func:`_capture_mask` on the library, or None if only exact
+        matches are excluded.
+    :param freq: ``(position, letter)`` base frequencies of junk reads.
+    :return: ``(position, letter)`` array; each position sums to the probability that
+        a junk read is excluded.
+    """
+    n_positions, n_letters = freq.shape
+    positions = np.arange(n_positions)
+    own = freq[positions, codes - 1]  # (barcode, position)
+    p = np.exp(np.log(own).sum(axis=1))  # (barcode,)
+    excluded = np.zeros((n_positions, n_letters))
+    weight = p.copy()  # each barcode's own letters: itself, and unchanged positions
+    if share is not None:
+        # neighbor (j, a) of barcode b: probability p(b) f(j, a) / f(j, b_j)
+        q = p[:, None, None] * share * freq[None] / own[:, :, None]
+        excluded += q.sum(axis=0)  # the changed position takes letter a
+        # every other position keeps the barcode's letter
+        unchanged = q.sum(axis=(1, 2))[:, None] - q.sum(axis=2)  # (barcode, position)
+    for j in range(n_positions):
+        w = weight if share is None else weight + unchanged[:, j]
+        excluded[j] += np.bincount(codes[:, j] - 1, weights=w, minlength=n_letters)
+    return excluded
+
+
+def _junk_frequencies(
+    counts: NDArray,
+    library_codes: NDArray,
+    library_share: NDArray | None,
+    initial: NDArray | None = None,
+    max_iterations: int = 200,
+    tol: float = 1e-7,
+    history: int = 5,
+) -> NDArray:
+    """Base frequencies per position of junk reads, from the base counts of junk
+    candidates, which leave out the reads that match the library or lie near it.
+
+    Solves ``f = c / N + X(f)`` with ``N = n / (1 - P(f))``: the candidates' base counts
+    `c` (``n`` per position) are the junk's minus those of the excluded reads,
+    ``X(f)``, a share ``P(f)`` of the junk. Iterating this is EM for bases drawn
+    independently per position and observed only outside the excluded reads, so it
+    raises the likelihood ``sum(c / n * log(f)) - log(1 - P(f))`` per candidate, but
+    slowly when most junk is excluded (junk rich in the bases the library favors): the
+    error shrinks by about ``P`` per iteration, so a small step does not mean the
+    frequencies are close. It is accelerated with Anderson mixing of the last
+    `history` iterates, taking a mixed step only when it does not lower the
+    likelihood.
+
+    :param counts: ``(position, letter)`` base counts of junk candidates (may include
+        pseudocounts).
+    :param library_codes: Library codes (1 to A).
+    :param library_share: From :func:`_capture_mask` on the library, or None.
+    :param initial: Starting frequencies (default: the candidates').
+    :param max_iterations: Most iterations.
+    :param tol: Stop once an EM step changes no frequency by more than this.
+    :param history: Iterates used for Anderson mixing.
+    :return: ``(position, letter)`` frequencies.
+    """
+    observed = counts / counts.sum(axis=1, keepdims=True)
+
+    def excluded_and_likelihood(f: NDArray) -> tuple[NDArray, NDArray, float]:
+        excluded = _excluded_composition(library_codes, library_share, f)
+        p_excluded = np.minimum(excluded.sum(axis=1, keepdims=True), 0.99)
+        likelihood = (observed * np.log(f)).sum() - np.log1p(-p_excluded.mean())
+        return excluded, p_excluded, likelihood
+
+    def normalize(f: NDArray) -> NDArray:
+        f = np.maximum(f, 1e-12)
+        return f / f.sum(axis=1, keepdims=True)
+
+    freq = observed if initial is None else initial
+    excluded, p_excluded, _ = excluded_and_likelihood(freq)
+    iterates: list[NDArray] = []
+    images: list[NDArray] = []
+    for _ in range(max_iterations):
+        image = normalize(observed * (1 - p_excluded) + excluded)  # EM step
+        if np.abs(image - freq).max() <= tol:
+            return image
+        iterates = (iterates + [freq.ravel()])[-(history + 1) :]
+        images = (images + [image.ravel()])[-(history + 1) :]
+        image_state = excluded_and_likelihood(image)
+        freq, (excluded, p_excluded, _) = image, image_state
+        if len(iterates) > 1:
+            g = np.array(images)
+            residuals = g - np.array(iterates)
+            gamma = np.linalg.lstsq(
+                np.diff(residuals, axis=0).T, residuals[-1], rcond=None
+            )[0]
+            mixed = normalize((g[-1] - gamma @ np.diff(g, axis=0)).reshape(freq.shape))
+            mixed_state = excluded_and_likelihood(mixed)
+            if mixed_state[2] >= image_state[2]:
+                freq, (excluded, p_excluded, _) = mixed, mixed_state
+            else:  # mixing went astray: restart it from the EM step
+                iterates, images = [], []
+    return freq
+
+
+def _log_weights(codes: NDArray, mask: NDArray | None, freq: NDArray) -> NDArray:
+    """Log probability that a junk read matches each barcode: the barcode itself or,
+    with mismatch correction, a neighbor assigned to it, with bases drawn
+    independently per position from `freq`.
+
+    :param codes: ``(barcode, position)`` codes (1 to A).
+    :param mask: From :func:`_capture_mask`, or None without mismatch correction.
+    :param freq: ``(position, letter)`` base frequencies of junk reads.
+    :return: One log weight per barcode.
+    """
+    positions = np.arange(codes.shape[1])
+    own = freq[positions, codes - 1]  # (barcode, position)
+    log_weight = np.log(own).sum(axis=1)
+    if mask is not None:
+        # a neighbor's probability is the barcode's times f(new) / f(own) at the
+        # changed position
+        log_weight += np.log1p(
+            (np.einsum("nja,ja->nj", mask, freq, dtype=np.float64) / own).sum(axis=1)
+        )
+    return log_weight
+
+
+def _decoy_matches_partition(
+    df: pd.DataFrame,
+    indexes: tuple,
+    n_mismatches: int,
+    delta_mismatches: int,
+) -> pd.DataFrame:
+    """Per read: peak, whether it matches the library, the decoy it matches in each
+    decoy set (after mismatch correction), whether it is a junk candidate (matches
+    neither the library nor a sequence near it), and its bases.
+
+    :param df: Reads with columns ``barcode`` and ``peak``.
+    :param indexes: Library, its index, decoys, the index of each decoy set, and the
+        alphabet and length for encoding bases.
+    :param n_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :param delta_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :return: Data frame with columns ``peak``, ``is_library``, ``decoy_set_<i>``
+        (positions in the decoys, -1 for none), ``candidate``, and ``base_<j>``
+        (letter index in the alphabet, 255 for other characters).
+    """
+    library, library_index, decoys, set_indexes, alphabet, length = indexes
+    unique, inverse = np.unique(
+        df["barcode"].to_numpy(dtype=object).astype(str), return_inverse=True
+    )
+    unique = unique.astype(object)
+    library_match, near_library = _match_indices(
+        unique, library_index, library, n_mismatches, delta_mismatches
+    )
+    is_library = library_match >= 0
+    # reads near the library are left to it, even ties it does not correct: they are
+    # mostly reads of library barcodes with errors, which could otherwise be
+    # corrected to a decoy 2 mismatches from those barcodes
+    candidate = ~is_library & ~near_library
+    out = {
+        "peak": df["peak"].to_numpy(dtype=float),
+        "is_library": is_library[inverse],
+        "candidate": candidate[inverse],
+    }
+    for i, set_index in enumerate(set_indexes):
+        match = np.full(len(unique), -1, dtype=np.int32)
+        match[candidate] = _match_indices(
+            unique[candidate], set_index, decoys, n_mismatches, delta_mismatches
+        )[0]
+        out[f"decoy_set_{i}"] = match[inverse]
+    bases = np.full((len(unique), length), 255, dtype=np.uint8)
+    if candidate.any():
+        codes = _encode_alphabet(unique[candidate], alphabet)
+        if codes.shape[1] != length:
+            raise ValueError(
+                f"Length of barcodes ({length}) != length of reads ({codes.shape[1]})."
+            )
+        bases[candidate] = np.where(codes <= len(alphabet), codes - 1, 255)
+    for j in range(length):
+        out[f"base_{j}"] = bases[inverse, j]
+    if "filter" in df.columns:  # a second score, for a grid of thresholds
+        out["filter"] = df["filter"].to_numpy(dtype=float)
+    return pd.DataFrame(out, index=df.index)
+
+
+def _warn_outlier_decoys(
+    counts: pd.Series, weights: NDArray, alpha: float = 1e-3
+) -> pd.Index:
+    """Decoys matched by many more reads than chance allows, for a warning; their
+    matches are still counted.
+
+    Chance matches spread over the decoys in proportion to how likely junk reads are
+    to match each one (`weights`), so each decoy's count is about Poisson with mean
+    proportional to its weight. A decoy matched by many more reads collects reads
+    the chance model does not describe, such as junk whose bases are not independent
+    across positions (low-complexity reads). Such junk matches library barcodes as
+    well, so dropping these decoys would understate the false match rate. Logs a
+    warning naming the outliers.
+
+    :param counts: Number of reads matching each decoy (after mismatch correction, as
+        the matches counted for the false match rate), indexed by decoy.
+    :param weights: Relative chance of a junk read matching each decoy, aligned with
+        `counts`.
+    :param alpha: Family-wise significance level over all decoys.
+    :return: The outlier decoys.
+    """
+    n = len(counts)
+    is_outlier = np.zeros(n, dtype=bool)
+    values = counts.to_numpy()
+    for _ in range(10):  # the rate is re-estimated without the outliers
+        if is_outlier.all():
+            break
+        rate = values[~is_outlier].sum() / weights[~is_outlier].sum()
+        new = values > poisson.isf(alpha / n, rate * weights)
+        if (new == is_outlier).all():
+            break
+        is_outlier = new
+    outliers = counts.index[is_outlier]
+    if len(outliers) > 0:
+        top = counts[outliers].sort_values(ascending=False)
+        examples = ", ".join(f"{b} ({n} reads)" for b, n in top.head(5).items())
+        logger.warning(
+            f"{len(outliers)} decoy barcode(s) matched by many more reads than "
+            f"expected by chance: {examples}."
+        )
+    return outliers
+
+
+def _library_min_distance(library: NDArray, cap: int = 3) -> int:
+    """Smallest Hamming distance between two library barcodes, capped at `cap` (at
+    most 3), found with one-mismatch lookups.
+
+    Two barcodes are within 2 mismatches when a one-mismatch neighbor of one is within
+    one mismatch of the other.
+    """
+    if len(library) < 2:
+        return cap
+    alphabet = _barcode_alphabet(library)
+    codes = _encode_alphabet(library, alphabet)
+    index = _OneMismatchIndex(codes, alphabet)
+    if (index.count_within(codes) > 1).any():
+        return min(1, cap)
+    if cap <= 2:
+        return cap
+    n_alphabet = index.n_alphabet
+    for j in range(codes.shape[1]):
+        for step in range(1, n_alphabet):
+            neighbor = codes.copy()
+            neighbor[:, j] = (codes[:, j].astype(np.int64) - 1 + step) % n_alphabet + 1
+            if (index.count_within(neighbor) > 1).any():  # the barcode included
+                return 2
+    return min(3, cap)
+
+
+def _sequences_within(letters: list[int], radius: int) -> int:
+    """Number of sequences within `radius` mismatches of a sequence, with
+    ``letters[j]`` letters allowed at position ``j``."""
+    # coefficients of prod_j (1 + (letters[j] - 1) x): sequences at each distance
+    at_distance = [1]
+    for n_letters in letters:
+        at_distance = [
+            a + (n_letters - 1) * b
+            for a, b in zip(at_distance + [0], [0] + at_distance)
+        ]
+    return sum(at_distance[: radius + 1])
+
+
+def _default_decoys(library: NDArray, n_mismatches: int, seed: int) -> NDArray:
+    """Default decoys for :func:`thresholds_from_decoys`.
+
+    Decoys are as far from the library as library barcodes are from each other (2 or
+    3 mismatches), so reads of library barcodes with errors reach a decoy as often as
+    another library barcode, and always more than `n_mismatches` mismatches from it.
+    Beyond that minimum, there must be room for at least as many decoys as library
+    barcodes in half the sequences surely left by the library; otherwise the minimum
+    is used.
+
+    With mismatch correction, as many decoys as library barcodes, as crowded as the
+    library, so that decoy sets the size of the library collect corrected reads as
+    library barcodes do. Without it, exact matches do not depend on how crowded the
+    decoys are, so up to `_DECOYS_PER_BARCODE` times as many decoys are made, for
+    more decoy matches and a more precise estimate, but no more than half the
+    sequences surely left by the library (decoys use the library's letters at each
+    position), so the room is not exhausted.
+    """
+    if len(library) == 0:
+        return np.array([], dtype=str)
+    letters = [len(set(column)) for column in zip(*library)]
+    space = 1
+    for n_letters in letters:
+        space *= n_letters
+
+    def free(min_mismatches: int) -> int:
+        """Sequences surely at least `min_mismatches` from every library barcode."""
+        excluded = _sequences_within(letters, min_mismatches - 1)
+        return space - len(library) * excluded
+
+    # decoys must be more than n_mismatches from the library, or reads matching them
+    # count as library matches (or are left to the library) and never as decoy matches
+    required = max(2, n_mismatches + 1)
+    min_mismatches = max(required, _library_min_distance(library))
+    if min_mismatches > required and free(min_mismatches) // 2 < len(library):
+        min_mismatches = required
+    if n_mismatches > 0:
+        return make_decoy_barcodes(library, min_mismatches=min_mismatches, seed=seed)
+    n = min(
+        _DECOYS_PER_BARCODE * len(library),
+        max(len(library), free(min_mismatches) // 2),
+    )
+    return make_decoy_barcodes(
+        library, n=n, min_mismatches=min_mismatches, match_density=False, seed=seed
+    )
+
+
+def _empty_decoy_thresholds(q: NDArray) -> pd.DataFrame:
+    """Result of :func:`thresholds_from_decoys` with NaN thresholds and rates."""
+    nan = np.full(len(q), np.nan)
+    zeros = np.zeros(len(q), dtype=np.int64)
+    return pd.DataFrame(
+        {
+            "threshold": nan,
+            "quantile": q,
+            "library_matches": zeros,
+            "decoy_matches": zeros,
+            "false_match_rate": nan,
+            "false_match_rate_upper": nan,
+            "decoy_dispersion": nan,
+            "local_false_match_rate": nan,
+            "false_match_rate_below": nan,
+        }
+    )
+
+
+def _decoy_dispersion(
+    peak: NDArray, decoy: NDArray, weight: NDArray, thresholds: NDArray
+) -> NDArray:
+    """Dispersion of the decoy matches among the reads with ``peak > threshold``, for
+    each threshold: Pearson's statistic over the decoys divided by its degrees of
+    freedom, at least 1.
+
+    Under the chance model, each decoy's count is Poisson with mean proportional to
+    its weight, and the dispersion is about 1. Junk whose false matches clump on a
+    few sequences (low-complexity reads) makes the counts more variable, and the
+    dispersion is the factor by which the variance of the total exceeds Poisson.
+
+    :param peak: Peak of each decoy match (a read matching decoys in several decoy
+        sets counts once per set).
+    :param decoy: Decoy of each match.
+    :param weight: Relative chance of a junk read matching each decoy.
+    :param thresholds: Thresholds, sorted ascending.
+    :return: Dispersion per threshold.
+    """
+    n_decoys = len(weight)
+    dispersion = np.ones(len(thresholds))
+    if len(peak) == 0 or n_decoys < 2:
+        return dispersion
+    # sum over decoys of count^2 / weight, accumulated from the highest peak down: the
+    # k-th match of a decoy (0-based, by descending peak) adds (2k + 1) / weight
+    by_decoy = np.lexsort((-peak, decoy))
+    sorted_decoy = decoy[by_decoy]
+    first = np.r_[0, np.flatnonzero(np.diff(sorted_decoy)) + 1]
+    run_start = np.repeat(first, np.diff(np.r_[first, len(sorted_decoy)]))
+    rank = np.empty(len(peak))
+    rank[by_decoy] = np.arange(len(peak)) - run_start
+    increment = (2 * rank + 1) / weight[decoy]
+    by_peak = np.argsort(peak, kind="stable")
+    peak_sorted = peak[by_peak]
+    cum_increment = np.r_[0, np.cumsum(increment[by_peak])]
+    n_under = np.searchsorted(peak_sorted, thresholds, side="right")
+    n_matches = len(peak) - n_under
+    sum_sq = cum_increment[-1] - cum_increment[n_under]
+    above = n_matches > 0
+    # Pearson: sum (c - mu)^2 / mu = sum c^2 / mu - D, with mu = D * weight / sum(weight)
+    pearson = weight.sum() / n_matches[above] * sum_sq[above] - n_matches[above]
+    dispersion[above] = np.maximum(pearson / (n_decoys - 1), 1)
+    return dispersion
+
+
+def thresholds_from_decoys(
+    df_reads: pd.DataFrame | dd.DataFrame,
+    barcodes: Sequence[str],
+    decoys: Sequence[str] | None = None,
+    n_mismatches: int = 0,
+    delta_mismatches: int = 1,
+    seed: int = 0,
+    confidence: float = 0.95,
+    column: str = "peak",
+    filter_column: str | None = None,
+    filter_quantiles: Sequence[float] = tuple(np.linspace(0.1, 0.9, 9)),
+) -> pd.DataFrame:
+    """Estimate, for candidate peak thresholds, the share of library matches that are
+    false (chance matches), measured with decoy barcodes. Choose a threshold from the
+    result with :func:`select_threshold_from_decoys`.
+
+    Decoys look like the library but are not in it. A spot that is not a real
+    amplicon (noise, debris) gives a junk read, which matches a decoy about as often
+    as a library barcode, so the number of false library matches is estimated from
+    the number of decoy matches, scaled by the ratio of the chances that a junk read
+    matches the library and a decoy. That chance is computed for each barcode from
+    the junk reads' base frequencies at each position, treating positions as
+    independent, and includes, with mismatch correction, the one-mismatch neighbors
+    corrected to the barcode; so the estimate stays unbiased when junk reads favor
+    some bases and the library favors the same or other bases. The base frequencies
+    are estimated in bins of peak (about 5% of the reads each), so that junk whose bases
+    change with peak (for example dim spots called mostly as one base) is scaled by
+    the composition at its own peak; within a bin, the junk reads are assumed to share
+    one composition. They are estimated from the reads that neither match the library
+    nor lie within `n_mismatches` of it, corrected for the junk reads left out that
+    way, and shrunk toward those of all such reads. Each decoy match is scaled by the
+    ratio of its bin.
+    Decoys are as far from the library as library barcodes are from each other (2 or
+    3 mismatches), so reads of library barcodes with errors reach a decoy no more
+    often than another library barcode. Decoys matched by many more reads than chance
+    allows are named in a warning but still counted: their reads are not described
+    by the chance model (for example low-complexity reads), and such reads match
+    library barcodes as well. Unlike :func:`peak_thresholds_from_reads`, this does not
+    depend on the scale of the quality scores, so it works with every decoder.
+
+    Reads with ``peak > threshold`` are kept. The local rate (false matches per
+    library match among the reads just above a threshold) is fitted against peak by
+    isotonic regression as non-increasing, pooling neighboring library matches, so it
+    needs no window size.
+
+    :param df_reads: Reads with columns ``barcode`` and `column`, not filtered by
+        ``barcode_match`` and not mismatch corrected. With a dask data frame, reads are
+        matched per partition, and only the scores and match results are collected.
+        Reads without a finite score are left out.
+    :param barcodes: Library barcodes.
+    :param decoys: Decoy barcodes, each more than `n_mismatches` mismatches from
+        every library barcode (not checked). Reads matching a decoy closer to the
+        library count as library matches or are left to the library, never as decoy
+        matches, while the decoy still counts in the scaling, so the false match rate
+        is underestimated. Defaults to :func:`~scallops.reads.make_decoy_barcodes`, as
+        far from the library as library barcodes are from each other (2 or 3
+        mismatches, as room allows, and always more than `n_mismatches`): with
+        mismatch correction, as many as library
+        barcodes and as crowded as the library; without it, up to 10 times as many
+        (fewer when the library leaves little room), since exact matches do not
+        depend on how crowded the decoys are, and more decoys give more decoy
+        matches and so a more precise estimate.
+    :param n_mismatches: Correct reads with at most this many mismatches before counting
+        matches, as :func:`~scallops.reads.correct_mismatches` does; use the same value
+        as for the reads. Reads are corrected against the library first. Only reads
+        that do not match it and are not within `n_mismatches` of a library barcode
+        (ties the library does not correct) are corrected against the decoys, in sets
+        about the size of the library. The scaling accounts for the corrected
+        neighbors exactly with ``n_mismatches=1`` and ``delta_mismatches=1``; other
+        settings assume library barcodes and decoys collect corrected reads equally,
+        with a warning. Reads of library barcodes with two or more errors can still
+        reach a decoy, which makes the estimate slightly high, and count as junk when
+        estimating base frequencies.
+    :param delta_mismatches: See :func:`~scallops.reads.correct_mismatches`.
+    :param seed: Seed for :func:`~scallops.reads.make_decoy_barcodes` and for splitting
+        the decoys into sets.
+    :param confidence: Confidence level of ``false_match_rate_upper``, an upper
+        prediction bound on the number of false library matches. It accounts for
+        the noise of the decoy matches, which estimate the expected number, and of
+        the false library matches themselves, which vary around it (negative
+        binomial given the decoy matches), and is widened by the dispersion of the
+        decoy matches across decoys (quasi-Poisson).
+        :func:`select_threshold_from_decoys` requires it to meet the target, so
+        that thresholds keeping few reads, whose estimates are noisy, are not chosen
+        by chance.
+    :param column: Column of `df_reads` to threshold, higher meaning more likely a
+        real read (default ``peak``). For example, ``Q_min`` with
+        :func:`~scallops.reads.decode_em`, whose quality scores separate false
+        matches better than peak among reads with signal, though they cannot remove
+        spots without signal, which it calls as the dark base with high quality.
+        The score must not depend on the library (for example, quality scores from
+        ``decode_em(..., use_whitelist=True)``), or library and decoy matches are not
+        comparable. All mentions of peak below refer to this column.
+    :param filter_column: A second score to threshold, for a grid of thresholds on
+        both. For each cut on it (all reads, then its `filter_quantiles`), the reads
+        with a score above the cut get their own thresholds on `column`, as if they
+        were the only reads; reads are matched to the library and decoys once. For
+        example, ``column="Q_min", filter_column="peak"`` with
+        :func:`~scallops.reads.decode_em`: the peak cut removes spots without signal
+        and dim junk, and ``Q_min`` removes ambiguous calls. The same requirements as
+        for `column` apply. :func:`select_threshold_from_decoys` then chooses the
+        pair that keeps the most estimated true library matches. Choosing the best of
+        many pairs on the same reads makes the chosen pair's estimated rate somewhat
+        optimistic, more so when the scores separate true from false matches weakly
+        (as with :func:`~scallops.reads.decode_max`); fewer `filter_quantiles` make
+        it less so.
+    :param filter_quantiles: Quantiles of `filter_column` used as cuts, after the
+        cut that keeps all reads.
+    :return: One row per threshold, sorted by threshold: first ``-inf``, which keeps
+        all reads (``quantile`` NaN), then the peak quantiles 0 to 0.99 in steps of
+        0.005. Columns:
+
+        - ``threshold``, ``quantile``;
+        - ``library_matches``, ``decoy_matches``: matches among the kept reads;
+        - ``false_match_rate``: estimated share of kept library matches that are
+          false, and ``false_match_rate_upper``, its upper confidence bound (see
+          `confidence`);
+        - ``decoy_dispersion``: dispersion of the kept decoy matches across decoys
+          (Pearson's statistic over its degrees of freedom, at least 1), relative to
+          the chance model, in which each decoy's count is Poisson with mean
+          proportional to its chance of being matched. Above 1 when false matches
+          clump on a few sequences, such as low-complexity reads; the upper bound
+          treats the decoy and false library matches as independent ones,
+          ``decoy_dispersion`` times fewer, each counting ``decoy_dispersion`` times;
+        - ``local_false_match_rate``: estimated share of library matches among the
+          reads just above the threshold that are false;
+        - ``false_match_rate_below``: estimated share of the library matches the
+          threshold discards that are false; high when they are mostly junk.
+
+        With `filter_column`, one block of these rows per cut, preceded by the
+        columns ``filter_threshold`` (``-inf`` for the first block, which keeps all
+        reads) and ``filter_quantile`` (NaN for the first block); reads with
+        ``filter_column > filter_threshold`` and ``column > threshold`` are kept.
+
+        All thresholds and rates are NaN if there are no reads with a finite peak (and
+        finite `filter_column`) or no decoys.
+
+    :example:
+
+        .. code-block:: python
+
+            from scallops.reads import decode_em, decode_max
+            from scallops.spots import (
+                thresholds_from_decoys,
+                select_threshold_from_decoys,
+            )
+
+            reads = decode_max(spots, barcodes=barcodes)  # pandas or dask
+            thresholds = thresholds_from_decoys(
+                reads.query("label > 0"), barcodes["barcode"], n_mismatches=1
+            )
+            selected = select_threshold_from_decoys(thresholds)
+            threshold = None if selected is None else selected["threshold"]
+
+            # decode_em: a grid of peak cuts and Q_min thresholds
+            reads = decode_em(spots, barcodes=barcodes, dark_bases=["G"])
+            grid = thresholds_from_decoys(
+                reads.query("label > 0"),
+                barcodes["barcode"],
+                column="Q_min",
+                filter_column="peak",
+            )
+            selected = select_threshold_from_decoys(grid, criterion="overall")
+            if selected is not None:
+                # thresholds may be -inf (keep all reads), so compare directly
+                # rather than formatting them into a query string
+                reads = reads[
+                    (reads["peak"] > selected["filter_threshold"])
+                    & (reads["Q_min"] > selected["threshold"])
+                ]
+    """
+    if column == "barcode" or filter_column == "barcode":
+        raise ValueError("column and filter_column must not be 'barcode'")
+    if filter_column == column:
+        raise ValueError("filter_column must differ from column")
+    cut_q = np.asarray(filter_quantiles, dtype=float)
+    if filter_column is not None and ((cut_q < 0) | (cut_q > 1)).any():
+        raise ValueError("filter_quantiles must be in [0, 1]")
+    library = np.unique(np.asarray(barcodes, dtype=str))
+    user_decoys = decoys is not None
+    if decoys is None:
+        decoys = _default_decoys(library, n_mismatches, seed)
+    decoys = np.unique(np.asarray(decoys, dtype=str))
+    # the first row keeps all reads; then 0.5% steps, as peak_thresholds_from_reads
+    q = np.concatenate([[np.nan], np.linspace(0, 0.99, 199)])
+
+    def empty() -> pd.DataFrame:
+        out = _empty_decoy_thresholds(q)
+        if filter_column is not None:
+            out.insert(0, "filter_quantile", np.nan)
+            out.insert(0, "filter_threshold", np.nan)
+        return out
+
+    is_dask = isinstance(df_reads, dd.DataFrame)
+    if len(decoys) == 0 or (not is_dask and len(df_reads) == 0):
+        if len(decoys) == 0:
+            logger.warning(
+                "No decoy barcodes: the library leaves no room for barcodes "
+                "that are not near a library barcode (for example, barcodes with few "
+                "cycles), so the false match rate cannot be estimated."
+            )
+        return empty()
+    if user_decoys and len(decoys) < len(library):
+        logger.warning(
+            f"Only {len(decoys):,} decoy barcodes for {len(library):,} library barcodes; "
+            "the estimated false match rate may be imprecise."
+        )
+    # Library matches as the reads pipeline finds them; decoy matches among the other
+    # reads, corrected against the decoys alone, so reads of library barcodes with
+    # errors are corrected to the library first and never count as decoy matches.
+    # With mismatch correction, how often reads are corrected depends on how densely
+    # the barcodes are spaced (ties are not corrected), so correct against decoy sets
+    # the size of the library and add up the matches.
+    n_sets = max(1, round(len(decoys) / len(library))) if n_mismatches > 0 else 1
+    rng = np.random.default_rng(seed)
+    decoy_sets = np.array_split(rng.permutation(decoys), n_sets)
+
+    alphabet = _barcode_alphabet(library, decoys)
+    length = len(library[0])
+    indexes = (
+        pd.Index(library),
+        _fit_matcher(library, n_mismatches, delta_mismatches),
+        pd.Index(decoys),
+        [_fit_matcher(np.sort(d), n_mismatches, delta_mismatches) for d in decoy_sets],
+        alphabet,
+        length,
+    )
+    columns = ["barcode", column]
+    rename = {column: "peak"}
+    if filter_column is not None:
+        columns.append(filter_column)
+        rename[filter_column] = "filter"
+    if is_dask:
+        meta = pd.DataFrame(
+            {
+                "peak": pd.Series(dtype=float),
+                "is_library": pd.Series(dtype=bool),
+                "candidate": pd.Series(dtype=bool),
+                **{f"decoy_set_{i}": pd.Series(dtype=np.int32) for i in range(n_sets)},
+                **{f"base_{j}": pd.Series(dtype=np.uint8) for j in range(length)},
+                **(
+                    {"filter": pd.Series(dtype=float)}
+                    if filter_column is not None
+                    else {}
+                ),
+            }
+        )
+        matches = (
+            df_reads[columns]
+            .rename(columns=rename)
+            .map_partitions(
+                _decoy_matches_partition,
+                delayed(indexes),
+                n_mismatches,
+                delta_mismatches,
+                meta=meta,
+            )
+            .compute()
+        )
+    else:
+        matches = _decoy_matches_partition(
+            df_reads[columns].rename(columns=rename),
+            indexes,
+            n_mismatches,
+            delta_mismatches,
+        )
+    # a read without a finite score passes no threshold, and breaks the fits
+    finite = np.isfinite(matches["peak"].to_numpy())
+    if filter_column is not None:
+        finite &= np.isfinite(matches["filter"].to_numpy())
+    matches = matches[finite]
+
+    n_letters = len(alphabet)
+    library_codes = _encode_alphabet(library, alphabet)
+    decoy_codes = _encode_alphabet(decoys, alphabet)
+    library_mask = decoy_mask = library_share = None
+    if n_mismatches == 1 and delta_mismatches == 1:
+        library_one = _OneMismatchIndex(library_codes, alphabet)
+        library_mask, library_share = _capture_mask(library_codes, library_one)
+        decoy_mask = np.zeros(decoy_codes.shape + (n_letters,), dtype=bool)
+        decoy_index = pd.Index(decoys)
+        for decoy_set in decoy_sets:
+            set_codes = _encode_alphabet(decoy_set, alphabet)
+            decoy_mask[decoy_index.get_indexer(decoy_set)] = _capture_mask(
+                set_codes, _OneMismatchIndex(set_codes, alphabet), library_one
+            )[0]
+    elif n_mismatches > 0:
+        logger.warning(
+            "With n_mismatches other than 1 or delta_mismatches other than 1, library "
+            "and decoy barcodes are assumed to collect corrected reads equally, so "
+            "the estimated false match rate may be biased."
+        )
+
+    setup = (
+        n_sets,
+        len(decoys),
+        decoys,
+        length,
+        n_letters,
+        library_codes,
+        decoy_codes,
+        library_mask,
+        decoy_mask,
+        library_share,
+    )
+    if filter_column is None:
+        return _thresholds_from_matches(matches, q, setup, confidence, warn=True)
+    # the first cut keeps all reads
+    values = matches["filter"].to_numpy()
+    cut_quantiles = np.concatenate([[np.nan], cut_q])
+    if len(values) == 0:
+        return empty()
+    cuts = np.concatenate([[-np.inf], np.quantile(values, cut_q)])
+    blocks = []
+    for i, (cut, cut_quantile) in enumerate(zip(cuts, cut_quantiles)):
+        kept = matches[values > cut]
+        # outlier decoys are named once, for all reads
+        block = _thresholds_from_matches(kept, q, setup, confidence, warn=i == 0)
+        block.insert(0, "filter_quantile", cut_quantile)
+        block.insert(0, "filter_threshold", cut)
+        blocks.append(block)
+    return pd.concat(blocks, ignore_index=True)
+
+
+def _thresholds_from_matches(
+    matches: pd.DataFrame,
+    q: NDArray,
+    setup: tuple,
+    confidence: float,
+    warn: bool,
+) -> pd.DataFrame:
+    """Rows of :func:`thresholds_from_decoys` for one set of matched reads.
+
+    :param matches: From :func:`_decoy_matches_partition`, finite peaks only.
+    :param q: Quantiles of the thresholds (NaN first, for ``-inf``).
+    :param setup: Number of decoy sets, number of decoys, decoys, barcode length,
+        alphabet size, library and decoy codes, their capture masks (or None), and
+        the library's neighbor shares (or None).
+    :param confidence: See :func:`thresholds_from_decoys`.
+    :param warn: Name the decoys matched by many more reads than chance allows.
+    :return: One row per threshold.
+    """
+    (
+        n_sets,
+        n_decoys,
+        decoys,
+        length,
+        n_letters,
+        library_codes,
+        decoy_codes,
+        library_mask,
+        decoy_mask,
+        library_share,
+    ) = setup
+    if len(matches) == 0:
+        return _empty_decoy_thresholds(q)
+    peak = matches["peak"].to_numpy()
+    is_library = matches["is_library"].to_numpy()
+    order = np.argsort(peak, kind="stable")
+    peak_sorted = peak[order]
+    thresholds = np.concatenate([[-np.inf], np.quantile(peak_sorted, q[1:])])
+
+    # Junk reads are not uniform (a bright channel, low-complexity spots), so the
+    # chance of a junk read matching a barcode depends on its bases, and the bases of
+    # junk reads change with peak (dim spots are often called mostly as one base).
+    # Base frequencies per position are estimated from the reads that match neither
+    # the library nor a sequence near it, in bins of peak (shrunk toward all of them
+    # where there are few), and each library barcode and decoy is weighted by its
+    # probability of being matched under them. Pooling reads of different peaks
+    # would mix compositions, which positions treated as independent cannot describe.
+    bases = matches[[f"base_{j}" for j in range(length)]].to_numpy()
+    candidate = matches["candidate"].to_numpy()
+    # reads above threshold r are those with more than r thresholds below their peak
+    n_thresholds_below = np.searchsorted(thresholds, peak, side="left")
+    # bin s holds the reads with bin_edges[s] < n_thresholds_below <= bin_edges[s + 1]
+    # (the last bin: above the last threshold)
+    bin_edges = np.unique(
+        np.r_[0 : len(thresholds) : _RATIO_BIN_THRESHOLDS, len(thresholds) - 1]
+    )
+    read_bin = np.maximum(
+        np.searchsorted(bin_edges, n_thresholds_below, side="left") - 1, 0
+    )
+    bin_counts = np.zeros((len(bin_edges), length, n_letters))
+    rows, positions = np.nonzero(candidate[:, None] & (bases < n_letters))
+    np.add.at(
+        bin_counts,
+        (read_bin[rows], positions, bases[rows, positions].astype(np.int64)),
+        1,
+    )
+    all_counts = bin_counts.sum(axis=0) + 1  # pseudocount
+    overall_candidates = all_counts / all_counts.sum(axis=1, keepdims=True)
+
+    # reads per decoy, after mismatch correction, since those are the matches counted;
+    # each decoy is in one set
+    set_matches = [matches[f"decoy_set_{i}"].to_numpy() for i in range(n_sets)]
+    counts = np.zeros(len(decoys), dtype=np.int64)
+    for m in set_matches:
+        counts += np.bincount(m[m >= 0], minlength=n_decoys)
+    overall_freq = _junk_frequencies(all_counts, library_codes, library_share)
+    decoy_log_weight = _log_weights(decoy_codes, decoy_mask, overall_freq)
+    # reported only: their excess may come from junk that reaches library barcodes as
+    # well, so dropping them would understate the false match rate
+    if warn:
+        _warn_outlier_decoys(
+            pd.Series(counts, index=decoys),
+            np.exp(decoy_log_weight - decoy_log_weight.max()),
+        )
+    decoy_counts = np.zeros(len(matches), dtype=np.int64)
+    for m in set_matches:
+        decoy_counts += m >= 0
+
+    # expected false library matches per decoy match, per bin of peak
+    log_ratio = np.zeros(len(bin_edges))
+    f = overall_freq
+    for s in range(len(bin_edges)):
+        shrunk = bin_counts[s] + _COMPOSITION_PRIOR_READS * overall_candidates
+        f = _junk_frequencies(shrunk, library_codes, library_share, initial=f)
+        log_ratio[s] = logsumexp(
+            _log_weights(library_codes, library_mask, f)
+        ) - logsumexp(_log_weights(decoy_codes, decoy_mask, f))
+    read_ratio = np.exp(log_ratio)[read_bin][order]  # sorted by peak
+    # estimated false library matches contributed by each read
+    false_sorted = decoy_counts[order] * read_ratio
+
+    cum_library = np.concatenate([[0], np.cumsum(is_library[order])])
+    cum_decoy = np.concatenate([[0], np.cumsum(decoy_counts[order])])
+    cum_false = np.concatenate([[0], np.cumsum(false_sorted)])
+    cum_ratio = np.concatenate([[0], np.cumsum(read_ratio)])
+    n = len(peak_sorted)
+    n_under = np.searchsorted(peak_sorted, thresholds, side="right")  # peak <= t
+    library_matches = cum_library[-1] - cum_library[n_under]
+    decoy_matches = cum_decoy[-1] - cum_decoy[n_under]
+    false_matches = cum_false[-1] - cum_false[n_under]
+    # false matches per decoy match among the kept reads; without decoy matches, the
+    # mean over the kept reads
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(
+            decoy_matches > 0,
+            false_matches / decoy_matches,
+            (cum_ratio[-1] - cum_ratio[n_under]) / (n - n_under),
+        )
+    # upper prediction bound on the false library matches, accounting for the noise
+    # of both counts: the decoy matches estimate the mean, and the false library
+    # matches vary around it. With a flat prior on the mean decoy count, the false
+    # matches (mean `ratio` times it) are negative binomial given the decoy count.
+    # Widened by the dispersion of the decoy counts across decoys (quasi-Poisson: as if
+    # there were decoy_matches / dispersion independent matches, each standing for
+    # dispersion of them), so false matches that clump on a few sequences are not
+    # taken for precise.
+    dispersion = _decoy_dispersion(
+        np.concatenate([peak[m >= 0] for m in set_matches]),
+        np.concatenate([m[m >= 0] for m in set_matches]),
+        np.exp(decoy_log_weight - decoy_log_weight.max()),
+        thresholds,
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        false_matches_upper = dispersion * nbinom.ppf(
+            confidence, decoy_matches / dispersion + 1, 1 / (1 + ratio)
+        )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        false_match_rate = np.where(
+            library_matches > 0, false_matches / library_matches, np.nan
+        )
+        false_match_rate_upper = np.where(
+            library_matches > 0, false_matches_upper / library_matches, np.nan
+        )
+    # local false match rate, fitted against peak as non-increasing: false matches
+    # per library match, pooled over neighboring library matches. Library matches are
+    # grouped in runs of `size` by peak, and each group also takes the false matches of
+    # the reads between it and the previous group (the reads after the last library
+    # match go to the last group), so isotonic regression weighted by library matches
+    # pools groups as their total false matches over their library matches. Groups of
+    # several library matches keep a few low-peak reads from dominating the fit at the
+    # lowest thresholds.
+    n_library = int(cum_library[-1])
+    local_false_match_rate = np.full(len(thresholds), np.nan)
+    if n_library > 0:
+        size = max(1, n_library // _LOCAL_RATE_GROUPS)
+        n_groups = -(-n_library // size)
+        group = np.minimum(cum_library[:-1] // size, n_groups - 1)
+        library_group = group[is_library[order]]
+        weight = np.bincount(library_group, minlength=n_groups)
+        group_peak = (
+            np.bincount(
+                library_group,
+                weights=peak_sorted[is_library[order]],
+                minlength=n_groups,
+            )
+            / weight
+        )
+        group_false = np.bincount(group, weights=false_sorted, minlength=n_groups)
+        rate_per_group = (
+            IsotonicRegression(increasing=False, y_min=0, y_max=1)
+            .fit(group_peak, group_false / weight, sample_weight=weight)
+            .predict(group_peak)
+        )
+        above = n_under < n
+        local_false_match_rate[above] = rate_per_group[group[n_under[above]]]
+    library_below = cum_library[n_under]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        false_match_rate_below = np.where(
+            library_below > 0, cum_false[n_under] / library_below, np.nan
+        )
+    return pd.DataFrame(
+        {
+            "threshold": thresholds,
+            "quantile": q,
+            "library_matches": library_matches,
+            "decoy_matches": decoy_matches,
+            "false_match_rate": false_match_rate,
+            "false_match_rate_upper": false_match_rate_upper,
+            "decoy_dispersion": dispersion,
+            "local_false_match_rate": local_false_match_rate,
+            "false_match_rate_below": false_match_rate_below,
+        }
+    )
+
+
+def select_threshold_from_decoys(
+    thresholds: pd.DataFrame,
+    max_false_match_rate: float | None = None,
+    criterion: Literal["local", "overall"] = "local",
+) -> pd.Series | None:
+    """Choose a peak threshold from the estimated false match rates of
+    :func:`thresholds_from_decoys`.
+
+    Reads with ``peak > threshold`` are kept. The threshold is chosen by `criterion`:
+
+    - ``"local"``: the lowest threshold where the reads just above it, the ones a
+      slightly lower threshold would add, have an estimated false match rate
+      (``local_false_match_rate``) of at most `max_false_match_rate`, and all kept
+      library matches together do too (``false_match_rate_upper``, the upper
+      confidence bound), so that a threshold supported by only a few reads is not
+      chosen. A pile of low-peak spots whose library matches are mostly false is cut
+      even when it is small next to the rest, which the overall criterion tolerates.
+    - ``"overall"``: the lowest threshold where all kept library matches together have
+      an estimated false match rate (``false_match_rate_upper``) of at most
+      `max_false_match_rate`.
+
+    With a grid (``filter_column`` in :func:`thresholds_from_decoys`), the threshold
+    is chosen this way within each cut of the filter, and the cut whose chosen row
+    keeps the most estimated true library matches
+    (``library_matches * (1 - false_match_rate)``) wins; keep reads with
+    ``filter_column > filter_threshold`` and ``column > threshold``.
+
+    :param thresholds: Result of :func:`thresholds_from_decoys`.
+    :param max_false_match_rate: Largest acceptable estimated false match rate.
+        Defaults to 0.05 for ``"local"`` (which applies it to the reads at the
+        threshold and to all kept reads) and 0.01 for ``"overall"``.
+    :param criterion: ``"local"`` or ``"overall"``; see above.
+    :return: The row of `thresholds` chosen, or None if no threshold meets the
+        criterion. Its ``threshold`` is ``-inf`` when all reads meet it, so reads need
+        not be filtered by peak. If none does, a warning is logged: either peak does
+        not separate true from false matches, so filtering by peak would mostly lose
+        reads, or there are too few library matches to show the target is met.
+
+    :example:
+
+        .. code-block:: python
+
+            from scallops.spots import (
+                thresholds_from_decoys,
+                select_threshold_from_decoys,
+            )
+
+            thresholds = thresholds_from_decoys(reads, barcodes["barcode"])
+            selected = select_threshold_from_decoys(
+                thresholds, max_false_match_rate=0.01
+            )
+            threshold = None if selected is None else selected["threshold"]
+    """
+    if criterion not in ("local", "overall"):
+        raise ValueError(f"criterion must be 'local' or 'overall', got {criterion!r}")
+    if max_false_match_rate is None:
+        max_false_match_rate = 0.05 if criterion == "local" else 0.01
+    if not 0 < max_false_match_rate <= 1:
+        raise ValueError(
+            f"max_false_match_rate must be in (0, 1], got {max_false_match_rate}"
+        )
+    if thresholds["threshold"].isna().all():
+        # thresholds_from_decoys logged why the rates could not be estimated
+        return None
+    if criterion == "local":
+        rate_name = "local false match rate"
+    else:
+        rate_name = "false match rate (upper confidence bound)"
+    if "filter_threshold" not in thresholds.columns:
+        position = _select_position(thresholds, max_false_match_rate, criterion)
+        if position is not None:
+            return thresholds.iloc[position]
+        _warn_no_threshold(thresholds, max_false_match_rate, criterion, rate_name)
+        return None
+    # a grid: the criterion within each cut of the filter, then the cut whose chosen
+    # row keeps the most estimated true library matches (the lowest cut on ties)
+    best_row, best_true = None, -np.inf
+    for _, block in thresholds.groupby("filter_threshold", sort=True):
+        position = _select_position(block, max_false_match_rate, criterion)
+        if position is None:
+            continue
+        row = block.iloc[position]
+        true_matches = row["library_matches"] * (1 - row["false_match_rate"])
+        if true_matches > best_true:
+            best_row, best_true = row, true_matches
+    if best_row is not None:
+        return best_row
+    rate = thresholds[
+        "local_false_match_rate" if criterion == "local" else "false_match_rate_upper"
+    ]
+    if rate.isna().all():
+        logger.warning("No reads match a library barcode; reads are not filtered.")
+    else:
+        best = thresholds.loc[rate.idxmin()]
+        logger.warning(
+            f"No pair of thresholds has an estimated {rate_name} <= "
+            f"{max_false_match_rate:.2%}; the lowest is {rate.min():.2%} at "
+            f"filter > {best['filter_threshold']:.4g} and score > "
+            f"{best['threshold']:.4g}, keeping {best['library_matches']:,} library "
+            "matches. Reads are not filtered."
+        )
+    return None
+
+
+def _select_position(
+    thresholds: pd.DataFrame,
+    max_false_match_rate: float,
+    criterion: str,
+) -> int | None:
+    """Position of the row :func:`select_threshold_from_decoys` chooses among one
+    set of thresholds (sorted ascending), or None."""
+    if thresholds["threshold"].isna().all():
+        return None
+    # all kept matches must meet the target too (upper confidence bound), so the local
+    # criterion cannot rest on a few reads above the last decoy match, where the
+    # fitted local rate is 0
+    ok = thresholds["false_match_rate_upper"].to_numpy() <= max_false_match_rate
+    if criterion == "local":
+        ok &= thresholds["local_false_match_rate"].to_numpy() <= max_false_match_rate
+    return int(np.argmax(ok)) if ok.any() else None
+
+
+def _warn_no_threshold(
+    thresholds: pd.DataFrame,
+    max_false_match_rate: float,
+    criterion: str,
+    rate_name: str,
+) -> None:
+    """Warn that no peak threshold meets the target, naming the best one."""
+    threshold = thresholds["threshold"].to_numpy()
+    library_matches = thresholds["library_matches"].to_numpy()
+    rate = thresholds[
+        "local_false_match_rate" if criterion == "local" else "false_match_rate_upper"
+    ].to_numpy()
+    if np.isnan(rate).all():
+        logger.warning(
+            "No reads match a library barcode; reads are not filtered by peak."
+        )
+    else:
+        best = np.nanargmin(rate)
+        logger.warning(
+            f"No peak threshold has an estimated {rate_name} <= "
+            f"{max_false_match_rate:.2%}; the lowest is {rate[best]:.2%} at peak > "
+            f"{threshold[best]:.4g}, keeping {library_matches[best]:,} of "
+            f"{library_matches[0]:,} library matches. Reads are not filtered by peak: "
+            "peak does not separate true from false matches here. Less mismatch "
+            "correction, a stricter quality filter, or a different decoder may help."
+        )
 
 
 def _find_peaks(

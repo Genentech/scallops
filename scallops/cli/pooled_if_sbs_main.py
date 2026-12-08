@@ -229,6 +229,35 @@ def _create_reads_parser(subparsers, default_help):
     )
 
     parser.add_argument(
+        "--threshold-peaks-method",
+        default=None,
+        choices=["quality", "decoy"],
+        help="How `--threshold-peaks auto` chooses the threshold. `quality` maximizes "
+        "F1 against reads with high quality scores (Q_mean >= 60), which depends on "
+        "the decoder and image intensity range. `decoy` chooses it from the estimated "
+        "rate of chance matches to the barcode library, measured with decoy barcodes "
+        "(see `--false-match-rate-criterion`). Default: `quality` for `--decoder max`, "
+        "`decoy` for the other decoders, whose quality scores are capped at Q60.",
+    )
+    parser.add_argument(
+        "--false-match-rate-criterion",
+        default=None,
+        choices=["local", "overall"],
+        help="For `--threshold-peaks-method decoy`: `local` takes the lowest threshold "
+        "where the reads just above it have an estimated false match rate of at most "
+        "`--max-false-match-rate`, so a pile of low-peak spots with mostly false "
+        "matches is cut. `overall` takes the lowest threshold where all kept matches "
+        "together reach it. Default: `local`.",
+    )
+    parser.add_argument(
+        "--max-false-match-rate",
+        type=float,
+        default=None,
+        help="For `--threshold-peaks-method decoy`: largest acceptable estimated share "
+        "of barcode matches that are false, at the threshold for the `local` criterion "
+        "(default 0.05) or of all kept matches for `overall` (default 0.01).",
+    )
+    parser.add_argument(
         "--threshold-peaks-crosstalk",
         type=str,
         default="auto",

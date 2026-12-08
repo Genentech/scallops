@@ -147,7 +147,9 @@ Filter the sequencing images, find candidate spots, and choose a peak threshold.
     scallops.spots.normalize_base_intensities
     scallops.spots.peak_thresholds_from_bases
     scallops.spots.peak_thresholds_from_reads
+    scallops.spots.select_threshold_from_decoys
     scallops.spots.std
+    scallops.spots.thresholds_from_decoys
     scallops.spots.transform_log
 
 Base Calling

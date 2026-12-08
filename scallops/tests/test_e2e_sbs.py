@@ -492,6 +492,113 @@ def test_reads_nuclei_labels(tmp_path):
         assert out["barcode"].str.contains("C").any()
         assert out["barcode_match"].any()
 
+    # decoy-based peak threshold: every 2-base sequence is a barcode here, so there
+    # are no decoys and reads are not filtered by peak
+    reads_decoy = str(tmp_path / "reads-decoy")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_decoy,
+            "--threshold-peaks",
+            "auto",
+            "--threshold-peaks-method",
+            "decoy",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    assert len(pd.read_parquet(os.path.join(reads_decoy, "labels"))) > 0
+
+    reads_max = pd.read_parquet(os.path.join(reads1, "reads"))
+    for decoder in ["em", "polar", "se"]:
+        reads_decoder = str(tmp_path / f"reads-{decoder}")
+        subprocess.check_call(
+            [
+                "scallops",
+                "pooled-sbs",
+                "reads",
+                "--spots",
+                spot_detect_zarr,
+                "--labels",
+                segment_zarr_path,
+                "--barcodes",
+                str(data_path.joinpath("experimentC", "barcodes.csv")),
+                "--label-name",
+                "nuclei",
+                "--output",
+                reads_decoder,
+                "--threshold-peaks",
+                "0.5",
+                "--decoder",
+                decoder,
+                "--dask-cluster",
+                '{"n_workers":1, "threads_per_worker":1}',
+            ]
+        )
+        out = pd.read_parquet(os.path.join(reads_decoder, "reads"))
+        assert len(out) == len(reads_max)
+        assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
+        assert out["barcode_match"].any()
+
+    # drop the C channel and call C as the base that fires no channel
+    spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
+    channel_index = spot_detection_args.index("--channel")
+    spot_detection_dark_args = (
+        spot_detection_args[: channel_index + 1]
+        + ["1", "2", "3"]  # G, T, A
+        + spot_detection_args[channel_index + 5 :]
+    )
+    spot_detection_dark_args[
+        spot_detection_dark_args.index("--output=" + spot_detect_zarr)
+    ] = "--output=" + spot_detect_dark_zarr
+    subprocess.check_call(spot_detection_dark_args)
+    for decoder in ["max", "em", "polar", "se"]:
+        reads_decoder = str(tmp_path / f"reads-dark-{decoder}")
+        subprocess.check_call(
+            [
+                "scallops",
+                "pooled-sbs",
+                "reads",
+                "--spots",
+                spot_detect_dark_zarr,
+                "--labels",
+                segment_zarr_path,
+                "--barcodes",
+                str(data_path.joinpath("experimentC", "barcodes.csv")),
+                "--label-name",
+                "nuclei",
+                "--output",
+                reads_decoder,
+                "--threshold-peaks",
+                "0.5",
+                "--bases",
+                "GTA",
+                "--encoding",
+                "G=100",
+                "T=010",
+                "A=001",
+                "C=000",
+                "--decoder",
+                decoder,
+                "--dask-cluster",
+                '{"n_workers":1, "threads_per_worker":1}',
+            ]
+        )
+        out = pd.read_parquet(os.path.join(reads_decoder, "reads"))
+        assert out["barcode"].str.contains("C").any()
+        assert out["barcode_match"].any()
+
 
 @pytest.mark.cli_e2e
 def test_e2e_cli(tmp_path, group_by_tile):
