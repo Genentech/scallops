@@ -1813,6 +1813,50 @@ def test_decode_mixture_crosstalk():
     off = fit_base_mixture(mixed, dark_bases=["G"], n_restarts=2, xtalk_tol=None)
     assert off["xtalk"] is None
 
+
+@pytest.mark.basecalls
+def test_em_joint_covariance_ignores_outliers():
+    """Cycles the outlier component absorbs do not shrink the joint covariance."""
+    from scallops.reads import _em_run
+
+    rng = np.random.default_rng(0)
+    E = np.eye(2)
+    n, sd_on, sd_off = 4000, 0.2, 0.15
+    base = rng.integers(0, 2, n)
+    u = np.empty((n, 1, 2))
+    for b in (0, 1):
+        m = base == b
+        u[m, 0, b] = np.exp(rng.normal(0, sd_on, m.sum()))  # on: lognormal near 1
+        u[m, 0, 1 - b] = rng.normal(0, sd_off, m.sum())  # off: Gaussian near 0
+    # a fifth of the cycles get an off channel far outside its state
+    outlier = rng.random(n) < 0.2
+    u[outlier, 0, 1 - base[outlier]] = 2.5
+    expected = np.diag([sd_on**2, sd_off**2])
+    model = dict(
+        mu=np.zeros((2, 2)),
+        sd=np.full((2, 2), 0.3),
+        cov=np.stack([np.diag([0.09, 0.09])] * 2),
+        pi=np.full((1, 2), 0.5),
+        outlier=0.01,
+        t_dof=None,  # Gaussian, so the covariance is the inliers' covariance
+    )
+    fit, _ = _em_run(
+        u,
+        E,
+        model,
+        n_iter=50,
+        tol=1e-9,
+        var_floor=1e-6,
+        tied=False,
+        anneal=False,
+        full=True,
+        fixed_w=np.eye(2)[base][:, np.newaxis, :],
+    )
+    for b in (0, 1):
+        # base b's on channel is b; the expected covariance is ordered (on, off)
+        cov = fit["cov"][b][np.ix_([b, 1 - b], [b, 1 - b])]
+        np.testing.assert_allclose(np.diag(cov), np.diag(expected), rtol=0.1)
+
     # non-orthogonal encodings are not corrected
     E2 = np.array([[0, 0], [0, 1], [1, 1], [1, 0]])
     spots2, _ = _simulate_spots(E2, list("GTAC"), n=400, seed=1)

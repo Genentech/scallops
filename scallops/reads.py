@@ -1399,14 +1399,14 @@ _EM_U_RANGE = (-1.0, 3.0)  # support of the outlier component, in normalized uni
 
 
 def _em_values(u: NDArray, E: NDArray) -> tuple[NDArray, NDArray]:
-    """Values modelled by each base's channel states, ``(read, t, base, c)``.
+    """Values modeled by each base's channel states, ``(read, t, base, c)``.
 
     Off states model ``u`` directly; on states model ``log u`` (lognormal), since on
     signal varies multiplicatively and a symmetric on state would put spurious
     density near 0, where it captures dark cycles.  ``u`` is clipped to
     :data:`_EM_U_RANGE`.
 
-    :return: ``(val, valid)``: modelled value, and whether it is in the state's
+    :return: ``(val, valid)``: modeled value, and whether it is in the state's
         support (on states need ``u > 0``).
     """
     lo, hi = _EM_U_RANGE
@@ -1553,12 +1553,12 @@ def _em_joint_logpdf(
     model: dict,
     val: NDArray | None = None,
     valid: NDArray | None = None,
-) -> tuple[NDArray, NDArray]:
-    """Robust joint log densities ``(read, t, base)`` and inlier weights.
+) -> tuple[NDArray, NDArray, NDArray]:
+    """Robust joint log densities ``(read, t, base)``, inlier and t weights.
 
     Like :func:`_em_channel_logpdf` but with a full covariance ``cov[b]`` across
     channels per base (in the space of :func:`_em_values`), so channels that move
-    together for a base (e.g. both channels of a base that fires two) are modelled
+    together for a base (e.g. both channels of a base that fires two) are modeled
     jointly.  With ``t_dof``, each base's density is a multivariate t rather than a
     Gaussian: a single wild channel then inflates the distance to every base but
     the bases stay ranked by the rest of the cycle, whereas a per-cycle outlier
@@ -1566,8 +1566,10 @@ def _em_joint_logpdf(
     component, per cycle, remains for values outside a state's support.
 
     :param val: ``val, valid`` from :func:`_em_values`, if already computed.
-    :return: ``(log_p, weight)``: log densities and M-step weights (inlier
-        probability times the t-distribution weight).
+    :return: ``(log_p, inlier, tau)``, each ``(read, t, base)``: log densities, the
+        posterior probability that each cycle comes from the base's density rather
+        than the outlier component, and the t-distribution weight
+        :math:`(\nu + C) / (\nu + q)` (1 for a Gaussian).
     """
     from scipy.special import gammaln
 
@@ -1600,7 +1602,7 @@ def _em_joint_logpdf(
     log_in = float(np.log1p(-eps)) + log_f
     log_out = float(np.log(eps) - C * np.log(hi - lo)) if eps > 0 else -np.inf
     log_p = np.logaddexp(log_in, log_out)
-    return log_p, np.exp(log_in - log_p) * tau
+    return log_p, np.exp(log_in - log_p), tau
 
 
 def _em_loglik(u: NDArray, model: dict) -> NDArray:
@@ -1678,7 +1680,7 @@ def _em_run(
         if tied:
             log_p, inl_on, inl_off = _em_tied_logpdf(u, model, vals)
         elif full:
-            log_p, inlier = _em_joint_logpdf(u, model, val, valid)
+            log_p, inlier, tau = _em_joint_logpdf(u, model, val, valid)
         else:
             log_p, inlier = _em_channel_logpdf(u, model, val, valid)
             log_p = log_p.sum(axis=-1)
@@ -1697,11 +1699,15 @@ def _em_run(
         pi = w.mean(axis=0, dtype=float) + 1e-6
         model["pi"] = pi / pi.sum(axis=1, keepdims=True)
         if full:
-            wb = w * inlier  # (read, t, base): includes the t weight
+            # ECM for a t mixture with an outlier component: the base's inlier
+            # responsibility w * inlier weights everything; the t weight tau enters
+            # the mean and the covariance's sum but not its count
+            w_in = w * inlier  # (read, t, base)
+            wb = w_in * tau
             tot = wb.sum(axis=(0, 1), dtype=float) + 1e-12
             mu = np.einsum("ntb,ntbc->bc", wb, val, dtype=float) / tot[:, np.newaxis]
             dv = val - mu.astype(val.dtype)
-            n_b = (w * (inlier > 0)).sum(axis=(0, 1), dtype=float) + 1e-12
+            n_b = w_in.sum(axis=(0, 1), dtype=float) + 1e-12
             cov = (
                 np.einsum("ntb,ntbc,ntbd->bcd", wb, dv, dv, dtype=float, optimize=True)
                 / n_b[:, None, None]
@@ -1899,7 +1905,7 @@ def fit_base_mixture(
     (the default), the per-base stage instead models each base's channels jointly,
     with a full covariance in the same space (log for on channels, linear for off)
     and a multivariate t density (``t_dof``), so channels that move together for a
-    base, such as both channels of a base that fires two, are modelled jointly,
+    base, such as both channels of a base that fires two, are modeled jointly,
     while a single wild channel only lowers the fit of every base instead of making
     the call uninformative.
 
@@ -2004,7 +2010,7 @@ def fit_base_mixture(
     :param whitelist: Optional barcode whitelist.  After the unsupervised fit, the
         model is refit ``n_whitelist_rounds`` times on the fit reads whose calls
         match it, holding their calls fixed: those calls are correct by
-        construction, so they act as labelled training data.  Only barcodes as long
+        construction, so they act as labeled training data.  Only barcodes as long
         as the number of cycles are used.  ``None`` (default) fits without labels.
     :param n_whitelist_rounds: Number of refits on whitelist-matched reads.
     :param xtalk_tol: Largest off-diagonal term of the estimated crosstalk matrix,
@@ -2210,7 +2216,7 @@ def fit_base_mixture(
     best.update(base_labels=labels, loglik=best_ll, n_rescale=n_rescale, tied=tied)
 
     # Optionally refit on reads whose calls match the whitelist: their calls are
-    # correct by construction, so they serve as labelled training data
+    # correct by construction, so they serve as labeled training data
     best["n_whitelist_matched"] = []
     if whitelist is not None:
         wl = {bc for bc in whitelist if len(bc) == T}
@@ -2454,7 +2460,7 @@ def decode_mixture(
     (lognormal near 1), fitted by EM after normalizing each read by its background
     and brightness.  Dark bases (all-zero rows) need no threshold, and
     non-orthogonal encodings (a base that fires several channels, as A does in
-    2-color chemistry) are handled by modelling each base's channels jointly.  See
+    2-color chemistry) are handled by modeling each base's channels jointly.  See
     :func:`fit_base_mixture` for the model and fitting details.
 
     No whitelist or other decoder is needed.  On the scallops test data, this maps
