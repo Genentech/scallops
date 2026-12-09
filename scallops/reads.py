@@ -2290,7 +2290,8 @@ def _decode_mixture_chunk(
     calls = post.argmax(axis=-1)
     p_error = 1 - post.max(axis=-1)
     p_error[p_error < min_error] = min_error
-    Q = -10 * np.log10(p_error)
+    # float64, as declared in the Dask meta (the EM itself runs in float32)
+    Q = -10 * np.log10(p_error.astype(np.float64))
 
     df = (
         meta_df.iloc[offset.start : offset.stop].copy()
@@ -2724,7 +2725,7 @@ def _rfrac_from_sweep(
 ) -> float | None:
     """Find the r_frac that maximizes whitelist mapping rate via a vectorized grid sweep.
 
-    All r_frac values in ``[0.05, 0.50]`` are evaluated simultaneously using
+    All r_frac values in ``[0.05, 0.40]`` are evaluated simultaneously using
     broadcasting — no Python loop over the grid.  Cost is O(n·T·G) in memory
     and O(n·T·G + n·G·log|WL|) in time, where G = ``n_grid``.
 
@@ -2734,7 +2735,7 @@ def _rfrac_from_sweep(
     :param dark_base_idx: Index into ``base_labels_arr`` for the dark base.
     :param base_labels_arr: Ordered base labels (length = alphabet size).
     :param whitelist: 1-D array of barcode strings.
-    :param n_grid: Number of evenly-spaced r_frac candidates in ``[0.05, 0.50]``.
+    :param n_grid: Number of evenly-spaced r_frac candidates in ``[0.05, 0.40]``.
     :return: Optimal r_frac as a float, or ``None`` if no whitelist barcode has
         length ``T``.
     """
