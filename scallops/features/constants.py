@@ -13,6 +13,7 @@ from scallops.features.cp_measure_wrapper import (
     cp_intensity_distribution_radial,
     cp_intensity_distribution_zernike,
     cp_size_shape,
+    cp_texture,
 )
 from scallops.features.other import (
     corr_region,
@@ -22,7 +23,7 @@ from scallops.features.other import (
 )
 from scallops.features.puncta import puncta
 from scallops.features.spots import spot_count
-from scallops.features.texture import haralick, pftas
+from scallops.features.texture import pftas
 
 _cp_features_mask: dict[str, Callable] = {
     "sizeshape": cp_size_shape,
@@ -34,7 +35,7 @@ _cp_features_single_channel: dict[str, Callable] = {
     "granularity": get_granularity,
     "intensitydistribution": cp_intensity_distribution_radial,
     "intensitydistributionzernike": cp_intensity_distribution_zernike,
-    "haralick": haralick,
+    "haralick": cp_texture,
     "pftas": pftas,
 }
 _other_features_single_channel: dict[str, Callable] = {

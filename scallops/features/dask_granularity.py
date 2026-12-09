@@ -41,11 +41,10 @@ point is :func:`dask_get_granularity`. How each stage stays exact:
    Objects spanning blocks need no special handling, and the mask is read once.
 
 Values match the NumPy backend up to the order of the per-object summation
-(about 1e-12 in practice; the tests require 1e-9). With numba installed, blocks
-are reconstructed with cp_measure's ``reconstruction_by_dilation_2d``
-(bit-identical to skimage's, and it releases the GIL), and groups are settled
-with a queue started at their block edges (:func:`_rec_group`); without numba,
-both use skimage's.
+(about 1e-12 in practice; the tests require 1e-9). Blocks are reconstructed
+with cp_measure's numba ``reconstruction_by_dilation_2d`` (bit-identical to
+skimage's, and it releases the GIL), and groups are settled with a max-heap
+flood started at their block edges (:func:`_rec_group`).
 
 Limitations: 2D only; float64 arithmetic (matching cp_measure's
 ``precision="float64"``; its default keeps float32 input in float32); only
@@ -61,8 +60,12 @@ subsampling, background and reconstruction still use the whole image (they
 never read the mask), so selected objects keep their values. The result is a
 dask DataFrame indexed by the original labels
 (ascending, the order cp_measure's entry points give after relabelling to
-``1..N``), with known divisions. Each partition is a contiguous range of labels,
-built where its values were computed: per-object values stay with the scheduler
+``1..N``), with known divisions. Each partition is a contiguous range of labels.
+Per-object values are computed in partitions of objects in the order they first
+appear in the mask's blocks, so each block sends its sums to one or two of them
+however the labels are numbered (labels scattered across the image would
+otherwise make every block send a piece to every partition at every step), and
+are reordered into label ranges once at the end. They stay with the scheduler
 (on the workers, on distributed) throughout, and the client holds only the
 labels. The values are computed before it returns (the reconstruction needs
 results between rounds), so its partitions are already in memory.
@@ -78,11 +81,13 @@ from typing import Any, NamedTuple
 import dask
 import dask.array as da
 import dask.dataframe as dd
+import numba
 import numpy as np
 import pandas as pd
 import scipy.ndimage
 import scipy.sparse
 import skimage.morphology
+from cp_measure.core.numba._granularity import reconstruction_by_dilation_2d
 from numpy.typing import ArrayLike
 
 from scallops.utils import (
@@ -93,12 +98,6 @@ from scallops.utils import (
     _memory_budget,
     _persist_all,
 )
-
-try:
-    import numba
-    from cp_measure.core.numba._granularity import reconstruction_by_dilation_2d
-except ImportError:  # pragma: no cover - numba is optional
-    numba = None
 
 
 def _blocks(n: int, size: int) -> list[tuple[int, int]]:
@@ -132,7 +131,9 @@ def _interp(piece, rows: Grid, cols: Grid, a, b, c, d, r_lo, c_lo):
     i, j = np.meshgrid(
         rows.values(a, b) - r_lo, cols.values(c, d) - c_lo, indexing="ij"
     )
-    return scipy.ndimage.map_coordinates(piece, (i, j), order=1)
+    # float64 output: the interpolation computes in float64 whatever the input
+    # dtype, so an integer piece gives the values of its float64 copy.
+    return scipy.ndimage.map_coordinates(piece, (i, j), order=1, output=np.float64)
 
 
 def _piece(src: da.Array, r_lo, r_hi, c_lo, c_hi):
@@ -226,9 +227,7 @@ _CROSS = skimage.morphology.disk(1, dtype=bool)
 
 
 def _local_reconstruction(seed, mask):
-    if numba is not None:
-        return reconstruction_by_dilation_2d(seed, mask)
-    return skimage.morphology.reconstruction(seed, mask, footprint=_CROSS)
+    return reconstruction_by_dilation_2d(seed, mask)
 
 
 def _rec_block(seed, mask, up, down, left, right):
@@ -285,68 +284,123 @@ def _raises(edge, halo) -> bool:
 
 
 # Blocks per side of the groups settled in one task after the first round, and
-# the largest group side in pixels. A group task holds about 50 bytes per pixel
-# while it settles (input values and masks, their padded copies, the queue and
-# its flags, and the output blocks): ~470 MB at 3072 x 3072.
+# the largest group side in pixels. A group task holds about 40 bytes per pixel
+# while it settles (input values and masks, their padded copies, and the output
+# blocks), plus its heap: 16 bytes per entry, and a pixel waits there until every
+# higher value is popped (once per raise), so it can reach about one entry per
+# pixel, and growing it by doubling briefly holds both arrays (up to 48 bytes per
+# pixel). That is ~380 MB at 3072 x 3072 when few pixels change, up to ~830 MB
+# when a flood covers the group.
 _GROUP = 3
 _GROUP_MAX_SIDE = 3072
 
 
-if numba is not None:
+@numba.njit(cache=True, nogil=True)
+def _heap_push(hv, hi, n, v, q):  # pragma: no cover - compiled
+    """Push ``(v, q)`` on the max-heap of the first ``n`` entries of
+    ``(hv, hi)``, growing them when full. Returns the arrays and new size."""
+    if n == hv.size:
+        hv2 = np.empty(2 * hv.size, np.float64)
+        hi2 = np.empty(2 * hv.size, np.int64)
+        hv2[:n] = hv[:n]
+        hi2[:n] = hi[:n]
+        hv, hi = hv2, hi2
+    p = n
+    while p > 0:
+        parent = (p - 1) >> 1
+        if hv[parent] >= v:
+            break
+        hv[p] = hv[parent]
+        hi[p] = hi[parent]
+        p = parent
+    hv[p] = v
+    hi[p] = q
+    return hv, hi, n + 1
 
-    @numba.njit(cache=True, nogil=True)
-    def _flood_from(S, M, starts, max_pops):  # pragma: no cover - compiled
-        """Reconstruction by dilation (4-connected), in place in ``S``, when only
-        the flat pixel indices ``starts`` can be out of balance with a
-        neighbour: a FIFO queue started there (a pixel is queued at most once at
-        a time). Its cost follows the pixels that change, not the array size.
-        Returns False, with ``S`` partly propagated (still a valid seed, at most
-        the reconstruction), if it stops after ``max_pops`` pixels."""
-        H, W = S.shape
-        n = H * W
-        queue = np.empty(n, np.int64)  # a single large block can pass 2**31
-        queued = np.zeros(n, np.bool_)
-        head = 0
-        size = 0
-        for k in range(starts.size):
-            q = starts[k]
-            if not queued[q]:
-                queued[q] = True
-                queue[(head + size) % n] = q
-                size += 1
-        pops = 0
-        while size > 0:
-            pops += 1
-            if pops > max_pops:
-                return False
-            q = queue[head]
-            head = (head + 1) % n
-            size -= 1
-            queued[q] = False
-            r = q // W
-            c = q - r * W
-            v = S[r, c]
-            for k in range(4):
-                rr, cc = r, c
-                if k == 0:
-                    rr = r - 1
-                elif k == 1:
-                    rr = r + 1
-                elif k == 2:
-                    cc = c - 1
-                else:
-                    cc = c + 1
-                if rr < 0 or rr >= H or cc < 0 or cc >= W:
-                    continue
-                nv = min(v, M[rr, cc])
-                if nv > S[rr, cc]:
-                    S[rr, cc] = nv
-                    nq = rr * W + cc
-                    if not queued[nq]:
-                        queued[nq] = True
-                        queue[(head + size) % n] = nq
-                        size += 1
-        return True
+
+@numba.njit(cache=True, nogil=True)
+def _flood_from(S, M, starts):  # pragma: no cover - compiled
+    """Reconstruction by dilation (4-connected), in place in ``S`` (values
+    >= 0), when only the flat pixel indices ``starts`` can be out of balance
+    with a neighbour: a max-heap started there, popping the highest value
+    first. Every pixel that could raise one popped later is already popped,
+    so a pixel's value is final when it is popped: each spreads once, and
+    the cost follows the pixels that change (times the log of the heap),
+    however winding the floods are. A FIFO queue instead raises a pixel
+    again each time a higher value arrives along another path, which on
+    large floods costs many times the pixels that change."""
+    H, W = S.shape
+    hv = np.empty(max(16, starts.size), np.float64)
+    hi = np.empty(max(16, starts.size), np.int64)
+    n = 0
+    for k in range(starts.size):
+        q = starts[k]
+        v = S.flat[q]
+        if v > 0:  # 0 cannot raise anything: the values are >= 0
+            hv, hi, n = _heap_push(hv, hi, n, v, q)
+    while n > 0:
+        v = hv[0]
+        q = hi[0]
+        n -= 1
+        if n > 0:  # move the last entry to the root and sift it down
+            lv = hv[n]
+            li = hi[n]
+            p = 0
+            while True:
+                c = 2 * p + 1
+                if c >= n:
+                    break
+                if c + 1 < n and hv[c + 1] > hv[c]:
+                    c += 1
+                if hv[c] <= lv:
+                    break
+                hv[p] = hv[c]
+                hi[p] = hi[c]
+                p = c
+            hv[p] = lv
+            hi[p] = li
+        r = q // W
+        c0 = q - r * W
+        if v < S[r, c0]:
+            continue  # stale: raised again since this entry was pushed
+        for k in range(4):
+            rr, cc = r, c0
+            if k == 0:
+                rr = r - 1
+            elif k == 1:
+                rr = r + 1
+            elif k == 2:
+                cc = c0 - 1
+            else:
+                cc = c0 + 1
+            if rr < 0 or rr >= H or cc < 0 or cc >= W:
+                continue
+            nv = min(v, M[rr, cc])
+            if nv > S[rr, cc]:
+                S[rr, cc] = nv
+                hv, hi, n = _heap_push(hv, hi, n, nv, rr * W + cc)
+
+
+def _gather_persisted(objs) -> tuple:
+    """The values of persisted delayed objects. On a ``distributed`` client each
+    one's graph is a single future, gathered directly: ``dask.compute`` would
+    submit a new graph over them for the scheduler to build first, serially,
+    while the workers wait. Otherwise (local schedulers, where ``persist``
+    already computed them) this is ``dask.compute``."""
+    client = _active_client()
+    if client is not None:
+        from distributed import Future
+
+        futures = []
+        for obj in objs:
+            graph = obj.__dask_graph__()
+            value = graph[obj.key] if len(graph) == 1 else None
+            if not isinstance(value, Future):
+                break
+            futures.append(value)
+        else:
+            return tuple(client.gather(futures))
+    return dask.compute(*objs)
 
 
 def _join_halo(pieces):
@@ -392,24 +446,17 @@ def _rec_group(heights, widths, halos, *blocks):
         S[1:-1, 0], M[1:-1, 0] = left
     if right is not None:
         S[1:-1, -1], M[1:-1, -1] = right
-    if numba is not None:
-        # Pixels on the halo and on every block's first and last row and column
-        # (flat indices; a few times the group's perimeter, not its area).
-        edge_rows = np.unique(np.r_[0, H + 1, 1 + r_off[:-1], r_off[1:]])
-        edge_cols = np.unique(np.r_[0, W + 1, 1 + c_off[:-1], c_off[1:]])
-        starts = np.unique(
-            np.r_[
-                (edge_rows[:, None] * (W + 2) + np.arange(W + 2)).ravel(),
-                (np.arange(H + 2)[:, None] * (W + 2) + edge_cols).ravel(),
-            ]
-        )
-        # A queue is cheap when few pixels change; past about a quarter of the
-        # pixels (beyond the starting ones, each popped once), the full
-        # (raster-scan) reconstruction from here is faster.
-        if not _flood_from(S, M, starts, starts.size + S.size // 4):
-            S = reconstruction_by_dilation_2d(S, M)
-    else:
-        S = skimage.morphology.reconstruction(S, M, footprint=_CROSS)
+    # Pixels on the halo and on every block's first and last row and column
+    # (flat indices; a few times the group's perimeter, not its area).
+    edge_rows = np.unique(np.r_[0, H + 1, 1 + r_off[:-1], r_off[1:]])
+    edge_cols = np.unique(np.r_[0, W + 1, 1 + c_off[:-1], c_off[1:]])
+    starts = np.unique(
+        np.r_[
+            (edge_rows[:, None] * (W + 2) + np.arange(W + 2)).ravel(),
+            (np.arange(H + 2)[:, None] * (W + 2) + edge_cols).ravel(),
+        ]
+    )
+    _flood_from(S, M, starts)
     inner = S[1:-1, 1:-1]
     out = [
         np.ascontiguousarray(inner[r_off[i] : r_off[i + 1], c_off[j] : c_off[j + 1]])
@@ -438,6 +485,41 @@ def _rec_group(heights, widths, halos, *blocks):
     return (*out, flags)
 
 
+def _flat_halos(halos) -> tuple[tuple[int, ...], list]:
+    """``halos`` (per side, a list of ``(values, mask)`` strips or ``None``) as
+    the strip count per side (-1 for ``None``) and the strips, flat. Tasks get
+    them as positional arguments: dask finalizes a nested argument holding
+    delayed objects on its own, at a cost that dominated building a round."""
+    sides = tuple(-1 if h is None else len(h) for h in halos)
+    flat = [x for h in halos if h is not None for pair in h for x in pair]
+    return sides, flat
+
+
+def _unflat_halos(sides, flat) -> tuple:
+    out: list[list | None] = []
+    k = 0
+    for n in sides:
+        if n < 0:
+            out.append(None)
+        else:
+            out.append([(flat[k + 2 * a], flat[k + 2 * a + 1]) for a in range(n)])
+            k += 2 * n
+    return tuple(out)
+
+
+def _rec_block_task(sides, seed, mask, *flat):
+    """:func:`_rec_block` with its halo strips flat (:func:`_flat_halos`)."""
+    halos = _unflat_halos(sides, flat)
+    return _rec_block(seed, mask, *(h and h[0] for h in halos))
+
+
+def _rec_group_task(heights, widths, sides, *args):
+    """:func:`_rec_group` with the group's values and masks, then its halo
+    strips flat (:func:`_flat_halos`)."""
+    n = 2 * len(heights) * len(widths)
+    return _rec_group(heights, widths, _unflat_halos(sides, args[n:]), *args[:n])
+
+
 def reconstruction(
     seeds: list[da.Array],
     masks: list[da.Array],
@@ -455,9 +537,9 @@ def reconstruction(
     larger than ``_GROUP_MAX_SIDE / _GROUP``) and settle, in one task each, the
     groups holding a block to recompute, so a flood crosses the group's inner
     block edges in one round; the tiling shifts by one block each round, so
-    edges between groups in one round are inside a group in the next. Each block is a
-    fixed point by then, so only pixels on block edges can be out of balance:
-    with numba, the group is settled by a queue started there, whose cost
+    edges between groups in one round are inside a group in the next. Each block
+    is a fixed point by then, so only pixels on block edges can be out of
+    balance: the group is settled by a max-heap flood started there, whose cost
     follows the pixels that change (:func:`_rec_group`).
 
     :param seeds: 2D seed images, all with the same chunks, values >= 0.
@@ -499,7 +581,8 @@ def reconstruction(
                 mbs[c][i, j][:, 0],
                 mbs[c][i, j][:, -1],
             )
-        ]
+        ],
+        optimize_graph=False,
     )
     edges = {key: flat[4 * n : 4 * n + 4] for n, key in enumerate(r)}
     del flat
@@ -548,14 +631,14 @@ def reconstruction(
                 else None,
             )
             keys = [(c, i, j) for i in range(i0, i1) for j in range(j0, j1)]
+            sides, flat_halos = _flat_halos(halos)
             if rounds == 1:
                 ((_, i, j),) = keys
-                flat_halos = tuple(h and h[0] for h in halos)
                 tasks.append(
                     (
                         keys,
-                        dask.delayed(_rec_block, nout=2)(
-                            r[c, i, j], mbs[c][i, j], *flat_halos
+                        dask.delayed(_rec_block_task, nout=2)(
+                            sides, r[c, i, j], mbs[c][i, j], *flat_halos
                         ),
                     )
                 )
@@ -563,12 +646,13 @@ def reconstruction(
                 tasks.append(
                     (
                         keys,
-                        dask.delayed(_rec_group, nout=len(keys) + 1)(
-                            [chunks[0][i] for i in range(i0, i1)],
-                            [chunks[1][j] for j in range(j0, j1)],
-                            halos,
+                        dask.delayed(_rec_group_task, nout=len(keys) + 1)(
+                            tuple(chunks[0][i] for i in range(i0, i1)),
+                            tuple(chunks[1][j] for j in range(j0, j1)),
+                            sides,
                             *[r[k] for k in keys],
                             *[mbs[k[0]][k[1], k[2]] for k in keys],
+                            *flat_halos,
                         ),
                     )
                 )
@@ -576,15 +660,19 @@ def reconstruction(
         # flags come back to the client.
         n_out = sum(len(keys) for keys, _ in tasks)
         n_flags = len(tasks)
+        # No graph optimization: every task is needed, and culling the many
+        # small delayed layers (one per task and halo slice) costs the
+        # scheduler more than the round itself on large images.
         done = dask.persist(
             *[t[k] for keys, t in tasks for k in range(len(keys))],
             *[t[len(keys)] for keys, t in tasks],
             *(extra if rounds == 1 and extra else []),
+            optimize_graph=False,
         )
         if rounds == 1 and extra:
             extra = list(done[n_out + n_flags :])
         outs_p = done[:n_out]
-        flags = dask.compute(*done[n_out : n_out + n_flags])
+        flags = _gather_persisted(done[n_out : n_out + n_flags])
         del done
         active = set()
         n = 0
@@ -671,113 +759,111 @@ def _readback_geometry(mask: da.Array, new_shape) -> tuple[tuple[Grid, Grid], li
     return grids, spans
 
 
-if numba is not None:
+@numba.njit(cache=True, nogil=True)
+def _box_operator_nb(mask_blk, ids, rows, cols, r_lo, c_lo, hmax, wmax, pw):
+    """:func:`_readback_operator`'s CSR arrays ``(data, indices, indptr,
+    large)``, without sorting and without the GIL: each object's weights are
+    added into a dense box over the grid samples it touches (local
+    coordinates), and each box is then read out row-major, which gives
+    sorted indices with duplicates summed. A sample a pixel touches with
+    weight 0 is kept, as in the scipy build.
 
-    @numba.njit(cache=True, nogil=True)
-    def _box_operator_nb(mask_blk, ids, rows, cols, r_lo, c_lo, hmax, wmax, pw):
-        """:func:`_readback_operator`'s CSR arrays ``(data, indices, indptr,
-        large)``, without sorting and without the GIL: each object's weights are
-        added into a dense box over the grid samples it touches (local
-        coordinates), and each box is then read out row-major, which gives
-        sorted indices with duplicates summed. A sample a pixel touches with
-        weight 0 is kept, as in the scipy build.
-
-        An object whose box would hold more than the 4 entries per pixel the
-        scipy build stores (e.g. a long oblique object) is flagged in ``large``
-        and left out (its row is empty), so the boxes never take more memory
-        than the scipy build would."""
-        n = ids.size
-        h, w = mask_blk.shape
-        rmin = np.full(n, np.iinfo(np.int64).max, np.int64)
-        rmax = np.full(n, -1, np.int64)
-        cmin = np.full(n, np.iinfo(np.int64).max, np.int64)
-        cmax = np.full(n, -1, np.int64)
-        n_pixels = np.zeros(n, np.int64)
-        prev, k = mask_blk.dtype.type(0), 0
-        for i in range(h):
-            r = rows[i]
-            if r < 0 or r > hmax:
+    An object whose box would hold more than the 4 entries per pixel the
+    scipy build stores (e.g. a long oblique object) is flagged in ``large``
+    and left out (its row is empty), so the boxes never take more memory
+    than the scipy build would."""
+    n = ids.size
+    h, w = mask_blk.shape
+    rmin = np.full(n, np.iinfo(np.int64).max, np.int64)
+    rmax = np.full(n, -1, np.int64)
+    cmin = np.full(n, np.iinfo(np.int64).max, np.int64)
+    cmax = np.full(n, -1, np.int64)
+    n_pixels = np.zeros(n, np.int64)
+    prev, k = mask_blk.dtype.type(0), 0
+    for i in range(h):
+        r = rows[i]
+        if r < 0 or r > hmax:
+            continue
+        r0 = int(np.floor(r))
+        r1 = min(r0 + 1, hmax)
+        for j in range(w):
+            lab = mask_blk[i, j]
+            if lab <= 0:
                 continue
-            r0 = int(np.floor(r))
-            r1 = min(r0 + 1, hmax)
-            for j in range(w):
-                lab = mask_blk[i, j]
-                if lab <= 0:
-                    continue
-                c = cols[j]
-                if c < 0 or c > wmax:
-                    continue
-                if lab != prev:
-                    k = np.searchsorted(ids, lab)
-                    prev = lab
-                c0 = int(np.floor(c))
-                c1 = min(c0 + 1, wmax)
-                n_pixels[k] += 1
-                rmin[k] = min(rmin[k], r0 - r_lo)
-                rmax[k] = max(rmax[k], r1 - r_lo)
-                cmin[k] = min(cmin[k], c0 - c_lo)
-                cmax[k] = max(cmax[k], c1 - c_lo)
-        large = np.zeros(n, np.bool_)
-        off = np.zeros(n + 1, np.int64)
-        for k in range(n):
-            area = 0
-            if n_pixels[k]:
-                area = (rmax[k] - rmin[k] + 1) * (cmax[k] - cmin[k] + 1)
-                if area > 4 * n_pixels[k]:
-                    large[k] = True
-                    area = 0
-            off[k + 1] = off[k] + area
-        acc = np.zeros(off[n])
-        touched = np.zeros(off[n], np.uint8)
-        prev, k = mask_blk.dtype.type(0), 0
-        for i in range(h):
-            r = rows[i]
-            if r < 0 or r > hmax:
+            c = cols[j]
+            if c < 0 or c > wmax:
                 continue
-            r0 = int(np.floor(r))
-            fr = r - r0
-            r1 = min(r0 + 1, hmax)
-            for j in range(w):
-                lab = mask_blk[i, j]
-                if lab <= 0:
-                    continue
-                c = cols[j]
-                if c < 0 or c > wmax:
-                    continue
-                if lab != prev:
-                    k = np.searchsorted(ids, lab)
-                    prev = lab
-                if large[k]:
-                    continue
-                c0 = int(np.floor(c))
-                fc = c - c0
-                c1 = min(c0 + 1, wmax)
-                bw = cmax[k] - cmin[k] + 1
-                a = off[k] + (r0 - r_lo - rmin[k]) * bw - cmin[k]
-                b = off[k] + (r1 - r_lo - rmin[k]) * bw - cmin[k]
-                e, f = c0 - c_lo, c1 - c_lo
-                acc[a + e] += (1 - fr) * (1 - fc)
-                acc[a + f] += (1 - fr) * fc
-                acc[b + e] += fr * (1 - fc)
-                acc[b + f] += fr * fc
-                touched[a + e] = touched[a + f] = touched[b + e] = touched[b + f] = 1
-        indptr = np.zeros(n + 1, np.int64)
-        for k in range(n):
-            indptr[k + 1] = indptr[k] + touched[off[k] : off[k + 1]].sum()
-        data = np.empty(indptr[n])
-        indices = np.empty(indptr[n], np.int64)
-        q = 0
-        for k in range(n):
-            if off[k + 1] == off[k]:
+            if lab != prev:
+                k = np.searchsorted(ids, lab)
+                prev = lab
+            c0 = int(np.floor(c))
+            c1 = min(c0 + 1, wmax)
+            n_pixels[k] += 1
+            rmin[k] = min(rmin[k], r0 - r_lo)
+            rmax[k] = max(rmax[k], r1 - r_lo)
+            cmin[k] = min(cmin[k], c0 - c_lo)
+            cmax[k] = max(cmax[k], c1 - c_lo)
+    large = np.zeros(n, np.bool_)
+    off = np.zeros(n + 1, np.int64)
+    for k in range(n):
+        area = 0
+        if n_pixels[k]:
+            area = (rmax[k] - rmin[k] + 1) * (cmax[k] - cmin[k] + 1)
+            if area > 4 * n_pixels[k]:
+                large[k] = True
+                area = 0
+        off[k + 1] = off[k] + area
+    acc = np.zeros(off[n])
+    touched = np.zeros(off[n], np.uint8)
+    prev, k = mask_blk.dtype.type(0), 0
+    for i in range(h):
+        r = rows[i]
+        if r < 0 or r > hmax:
+            continue
+        r0 = int(np.floor(r))
+        fr = r - r0
+        r1 = min(r0 + 1, hmax)
+        for j in range(w):
+            lab = mask_blk[i, j]
+            if lab <= 0:
                 continue
+            c = cols[j]
+            if c < 0 or c > wmax:
+                continue
+            if lab != prev:
+                k = np.searchsorted(ids, lab)
+                prev = lab
+            if large[k]:
+                continue
+            c0 = int(np.floor(c))
+            fc = c - c0
+            c1 = min(c0 + 1, wmax)
             bw = cmax[k] - cmin[k] + 1
-            for p in range(off[k], off[k + 1]):
-                if touched[p]:
-                    dr, dc = divmod(p - off[k], bw)
-                    indices[q] = (rmin[k] + dr) * pw + cmin[k] + dc
-                    data[q] = acc[p]
-                    q += 1
-        return data, indices, indptr, large
+            a = off[k] + (r0 - r_lo - rmin[k]) * bw - cmin[k]
+            b = off[k] + (r1 - r_lo - rmin[k]) * bw - cmin[k]
+            e, f = c0 - c_lo, c1 - c_lo
+            acc[a + e] += (1 - fr) * (1 - fc)
+            acc[a + f] += (1 - fr) * fc
+            acc[b + e] += fr * (1 - fc)
+            acc[b + f] += fr * fc
+            touched[a + e] = touched[a + f] = touched[b + e] = touched[b + f] = 1
+    indptr = np.zeros(n + 1, np.int64)
+    for k in range(n):
+        indptr[k + 1] = indptr[k] + touched[off[k] : off[k + 1]].sum()
+    data = np.empty(indptr[n])
+    indices = np.empty(indptr[n], np.int64)
+    q = 0
+    for k in range(n):
+        if off[k + 1] == off[k]:
+            continue
+        bw = cmax[k] - cmin[k] + 1
+        for p in range(off[k], off[k + 1]):
+            if touched[p]:
+                dr, dc = divmod(p - off[k], bw)
+                indices[q] = (rmin[k] + dr) * pw + cmin[k] + dc
+                data[q] = acc[p]
+                q += 1
+    return data, indices, indptr, large
 
 
 def _merge_rows(a, b):
@@ -806,16 +892,13 @@ def _readback_operator(mask_blk, ids, grids, span: Span, new_shape):
     contribute 0 but still count), and duplicate (object, sample) entries are
     summed. Zero weights are kept, as there.
 
-    With numba the build runs without the GIL (:func:`_box_operator_nb`), so
-    blocks build in parallel on threads. Objects too large for its box (long
-    oblique ones) are built with scipy, whose COO-to-CSR conversion holds the
-    GIL; without numba, scipy builds every object."""
+    The build runs without the GIL (:func:`_box_operator_nb`), so blocks build
+    in parallel on threads. Objects too large for its box (long oblique ones)
+    are built with scipy, whose COO-to-CSR conversion holds the GIL."""
     rows, cols = grids[0].values(span.a, span.b), grids[1].values(span.c, span.d)
     hmax, wmax = new_shape[0] - 1, new_shape[1] - 1
     pw = span.c_hi - span.c_lo
     shape = (ids.size, (span.r_hi - span.r_lo) * pw)
-    if numba is None:
-        return _readback_operator_scipy(mask_blk, ids, rows, cols, span, hmax, wmax)
     data, indices, indptr, large = _box_operator_nb(
         mask_blk, ids, rows, cols, span.r_lo, span.c_lo, hmax, wmax, pw
     )
@@ -956,34 +1039,105 @@ def _label_pass(mask_blk, geometry, selected, *px_blks):
     return (ids, nbytes), readback, (ids, values)
 
 
-def _grid_pieces(recs, span: Span) -> list:
-    """Each channel's piece of the grid that a block's readback reads."""
-    return [_piece(rec, span.r_lo, span.r_hi, span.c_lo, span.c_hi) for rec in recs]
+class _PieceLayout(NamedTuple):
+    """Where a block's readback piece lies on the grid's blocks: grid block
+    rows ``i0:i1`` and columns ``j0:j1``, and the piece's rows ``r0:r1`` and
+    columns ``c0:c1`` within those blocks joined."""
+
+    i0: int
+    i1: int
+    j0: int
+    j1: int
+    r0: int
+    r1: int
+    c0: int
+    c1: int
 
 
-def _split(part, bounds) -> tuple:
+def _piece_layouts(spans: list, grid_chunks) -> list[_PieceLayout]:
+    """Each :class:`Span`'s :class:`_PieceLayout` on blocks of ``grid_chunks``."""
+    r_off = np.cumsum((0,) + tuple(grid_chunks[0]))
+    c_off = np.cumsum((0,) + tuple(grid_chunks[1]))
+    out = []
+    for s in spans:
+        i0 = int(np.searchsorted(r_off, s.r_lo, side="right")) - 1
+        i1 = int(np.searchsorted(r_off, s.r_hi, side="left"))
+        j0 = int(np.searchsorted(c_off, s.c_lo, side="right")) - 1
+        j1 = int(np.searchsorted(c_off, s.c_hi, side="left"))
+        r0, c0 = s.r_lo - int(r_off[i0]), s.c_lo - int(c_off[j0])
+        out.append(
+            _PieceLayout(
+                i0, i1, j0, j1, r0, r0 + s.r_hi - s.r_lo, c0, c0 + s.c_hi - s.c_lo
+            )
+        )
+    return out
+
+
+def _grid_blocks(rec_blocks, layout: _PieceLayout) -> list:
+    """The grid blocks a piece lies on, per channel then row-major, from each
+    channel's ``to_delayed()`` block array."""
+    return [
+        b[i, j]
+        for b in rec_blocks
+        for i in range(layout.i0, layout.i1)
+        for j in range(layout.j0, layout.j1)
+    ]
+
+
+def _join_piece(layout: _PieceLayout, blocks) -> np.ndarray:
+    """One channel's piece of the grid, from the blocks it lies on (row-major)."""
+    nj = layout.j1 - layout.j0
+    grid = [blocks[a : a + nj] for a in range(0, len(blocks), nj)]
+    if len(blocks) == 1:
+        return grid[0][0][layout.r0 : layout.r1, layout.c0 : layout.c1]
+    # Each block's part of the piece, then joined: joining whole blocks first
+    # would copy them (each much larger than the piece).
+    r_off = np.cumsum([0] + [row[0].shape[0] for row in grid])
+    c_off = np.cumsum([0] + [b.shape[1] for b in grid[0]])
+    rows = []
+    for i, row in enumerate(grid):
+        r0 = max(layout.r0 - r_off[i], 0)
+        r1 = min(layout.r1 - r_off[i], row[0].shape[0])
+        cells = []
+        for j, b in enumerate(row):
+            c0 = max(layout.c0 - c_off[j], 0)
+            c1 = min(layout.c1 - c_off[j], b.shape[1])
+            cells.append(b[r0:r1, c0:c1])
+        rows.append(cells)
+    return np.block(rows)
+
+
+def _split(part, which, n: int):
     """A block's ``(labels, (rows, len(labels)) values)``, split into one such
-    pair per partition, each holding the labels within ``bounds[i] = (first,
-    last)``, so each partition is sent only its own objects."""
+    pair per partition it holds labels of: ``which[i]`` is the position (in
+    ``0..n-1``) of label ``i``'s partition, so each partition is sent only its
+    own objects. With ``n == 1``, ``part`` itself."""
+    if n == 1:
+        return part
     ids, values = part
     out = []
-    for lo, hi in bounds:
-        a, b = np.searchsorted(ids, lo), np.searchsorted(ids, hi, side="right")
-        out.append((ids[a:b], values[:, a:b]))
+    for p in range(n):
+        m = which == p
+        out.append((ids[m], values[:, m]))
     return tuple(out)
 
 
-def _apply_readback(readback, bounds, *pieces):
-    """For one block, its operator applied to each channel's piece of the grid,
-    as ``(labels, (C, len(labels)) sums)`` split by :func:`_split` over the
-    partitions ``bounds``."""
+def _apply_readback(readback, which, n: int, layout: _PieceLayout, *blocks):
+    """For one block, its operator applied to each channel's piece of the grid
+    (joined from ``blocks``, the grid blocks it lies on, per channel), as
+    ``(labels, (C, len(labels)) sums)``, split by :func:`_split` when the
+    block holds labels of ``n > 1`` partitions."""
     ids, op = readback
+    per = (layout.i1 - layout.i0) * (layout.j1 - layout.j0)
+    pieces = [
+        _join_piece(layout, blocks[a : a + per]) for a in range(0, len(blocks), per)
+    ]
     if len(pieces) == 1:
         sums = np.asarray(op @ pieces[0].ravel())[None]
     else:
         x = np.stack([p.ravel() for p in pieces], axis=1)  # (piece pixels, C)
         sums = np.asarray(op @ x).T
-    return _split((ids, sums), bounds)
+    return _split((ids, sums), which, n)
 
 
 # ---------------------------------------------------------------------------
@@ -997,23 +1151,45 @@ _ROWS_PER_PARTITION = 100_000
 
 
 class _Partitions(NamedTuple):
+    """Where per-object values are computed: partitions of objects in the order
+    they first appear in the mask's blocks (row-major), so a block holds labels
+    of one or two partitions however the labels are numbered (a block holding
+    labels of every partition would send each step one piece per partition,
+    and the graph grows with blocks x partitions). The result is then reordered
+    once into ``out_bounds``, contiguous label ranges (:func:`_reorder`)."""
+
     labels: list  # each partition's labels (sorted), persisted
+    local: list[np.ndarray]  # the same labels, on the client
     blocks: list[list[int]]  # mask blocks holding labels of each partition
     of_block: list[list[int]]  # partitions holding labels of each block
-    bounds: list[tuple]  # each partition's (first, last) label
+    which: dict  # per block with labels of several partitions: see _split
+    out_labels: list[np.ndarray]  # each output partition's labels (sorted)
+    reorder: bool  # whether the partitions differ from the output partitions
     divisions: tuple
     n_objects: int
 
+    def call(self, k: int, func, *args):
+        """Delayed ``func(*args[:1], which, n, *args[1:])`` for block ``k``,
+        with one output per partition in ``of_block[k]`` (a single output when
+        it holds labels of one partition: ``which`` is then ``None``)."""
+        n = len(self.of_block[k])
+        which = self.which.get(k)
+        return dask.delayed(func, nout=n if n > 1 else None)(
+            args[0], which, n, *args[1:]
+        )
+
     def inputs(self, split: dict) -> list[list]:
-        """Per partition, its slices of the blocks' :func:`_split` outputs
-        (``split[k]``, one per partition in ``of_block[k]``), in block order."""
+        """Per partition, its pieces of the blocks' outputs (``split[k]``, from
+        :meth:`split`), in block order."""
         return [
-            [split[k][self.of_block[k].index(p)] for k in ks]
+            [
+                split[k]
+                if len(self.of_block[k]) == 1
+                else split[k][self.of_block[k].index(p)]
+                for k in ks
+            ]
             for p, ks in enumerate(self.blocks)
         ]
-
-    def block_bounds(self, k: int) -> list[tuple]:
-        return [self.bounds[p] for p in self.of_block[k]]
 
 
 def _collect_step(done: list, values: list[list]) -> list:
@@ -1028,34 +1204,98 @@ def _collect_step(done: list, values: list[list]) -> list:
 
 def _plan_partitions(labels: np.ndarray, block_ids: list) -> _Partitions:
     """Split ``labels`` (sorted, non-empty) into partitions of at most
-    ``_ROWS_PER_PARTITION`` labels, and find the blocks that hold each one's
-    labels, in block order (so per-object sums add up in the same order)."""
-    starts = np.arange(0, labels.size, _ROWS_PER_PARTITION)
-    first = labels[starts]
-    blocks: list[list[int]] = [[] for _ in starts]
+    ``_ROWS_PER_PARTITION`` labels, in the order they first appear in
+    ``block_ids`` (each block's labels, sorted, in block order), and find the
+    blocks that hold each one's labels, in block order (so per-object sums add
+    up in the same order, whatever the partitions)."""
+    size = _ROWS_PER_PARTITION
+    part = np.full(labels.size, -1, np.int64)  # partition of each label
+    positions = []
+    n_seen = 0
+    for ids in block_ids:
+        pos = np.searchsorted(labels, ids)
+        positions.append(pos)
+        new = pos[part[pos] < 0]
+        part[new] = (n_seen + np.arange(new.size)) // size
+        n_seen += new.size
+    n_parts = -(-labels.size // size)
+    order = np.argsort(part, kind="stable")  # by partition, then label
+    parts = np.split(labels[order], np.arange(size, labels.size, size))
+    blocks: list[list[int]] = [[] for _ in range(n_parts)]
     of_block = []
-    for k, ids in enumerate(block_ids):
-        ps = []
-        if ids.size:
-            ps = np.unique(np.searchsorted(first, ids, side="right") - 1).tolist()
-        of_block.append(ps)
-        for p in ps:
+    which = {}
+    for k, pos in enumerate(positions):
+        ps = np.unique(part[pos]) if pos.size else np.empty(0, np.int64)
+        of_block.append(ps.tolist())
+        for p in of_block[-1]:
             blocks[p].append(k)
-    parts = [labels[a : a + _ROWS_PER_PARTITION] for a in starts]
-    bounds = [(x[0], x[-1]) for x in parts]
+        if ps.size > 1:
+            which[k] = np.searchsorted(ps, part[pos])
     persisted = list(dask.persist(*[dask.delayed(x) for x in parts]))
-    divisions = tuple(first.tolist()) + (labels[-1].item(),)
-    return _Partitions(persisted, blocks, of_block, bounds, divisions, labels.size)
+    keys = list(which)
+    which = dict(
+        zip(keys, dask.persist(*[dask.delayed(which[k]) for k in keys]), strict=True)
+    )
+    out_labels = [labels[a : a + size] for a in range(0, labels.size, size)]
+    reorder = n_parts > 1 and not all(
+        np.array_equal(a, b) for a, b in zip(parts, out_labels, strict=True)
+    )
+    divisions = tuple(x[0].item() for x in out_labels) + (labels[-1].item(),)
+    return _Partitions(
+        persisted,
+        parts,
+        blocks,
+        of_block,
+        which,
+        out_labels,
+        reorder,
+        divisions,
+        labels.size,
+    )
+
+
+def _slice_frame(frame: pd.DataFrame, bounds) -> tuple:
+    """``frame`` (sorted by label) split into its rows within each ``(first,
+    last)`` label range of ``bounds``."""
+    index = frame.index.to_numpy()
+    out = []
+    for lo, hi in bounds:
+        a, b = np.searchsorted(index, lo), np.searchsorted(index, hi, side="right")
+        out.append(frame.iloc[a:b])
+    return tuple(out)
+
+
+def _concat_frames(*frames) -> pd.DataFrame:
+    return pd.concat(frames).sort_index()
+
+
+def _reorder(frames: list, parts: _Partitions) -> list:
+    """The partitions' frames (persisted, in partition order) as frames of the
+    output partitions (contiguous label ranges), persisted. One pass, once:
+    a partition sends each output partition its rows in that range."""
+    if not parts.reorder:
+        return frames
+    first = np.array([x[0] for x in parts.out_labels])
+    bounds = [(x[0], x[-1]) for x in parts.out_labels]
+    to_out: list[list] = [[] for _ in parts.out_labels]
+    for frame, labels_p in zip(frames, parts.local, strict=True):
+        # The output partitions this partition's labels fall in.
+        qs = np.unique(np.searchsorted(first, labels_p, side="right") - 1).tolist()
+        pieces = dask.delayed(_slice_frame, nout=len(qs))(
+            frame, [bounds[q] for q in qs]
+        )
+        for i, q in enumerate(qs):
+            to_out[q].append(pieces[i])
+    return _persist_all([dask.delayed(_concat_frames)(*fs) for fs in to_out])
 
 
 def _gather(labels_p, n_rows, *block_parts):
     """``(n_rows, len(labels_p))`` sums of the blocks' ``(labels, (n_rows,
-    len(labels)) values)`` over this partition's labels, added in block order."""
+    len(labels)) values)`` (each holding only this partition's labels), added
+    in block order."""
     total = np.zeros((n_rows, labels_p.size))
-    lo, hi = labels_p[0], labels_p[-1]
     for ids, values in block_parts:
-        a, b = np.searchsorted(ids, lo), np.searchsorted(ids, hi, side="right")
-        total[:, np.searchsorted(labels_p, ids[a:b])] += values[:, a:b]
+        total[:, np.searchsorted(labels_p, ids)] += values
     return total
 
 
@@ -1102,9 +1342,10 @@ def _empty_frame(columns, dtype) -> pd.DataFrame:
 
 
 def _to_dataframe(frames: list, parts: _Partitions, columns, dtype) -> dd.DataFrame:
-    """A dask DataFrame from persisted partition frames, with known divisions."""
+    """A dask DataFrame from persisted partition frames (in partition order),
+    reordered into contiguous label ranges, with known divisions."""
     return dd.from_delayed(
-        frames,
+        _reorder(frames, parts),
         meta=_empty_frame(columns, dtype),
         divisions=parts.divisions,
         verify_meta=False,
@@ -1132,7 +1373,7 @@ def _background_subtracted(
         cols = Grid(int(new_shape[1]), subsample_size, divide=True)
         subs = [resample(px, rows, cols, chunk) for px in channels]
     else:
-        subs = list(channels)
+        subs = [px.astype(np.float64) for px in channels]
     imgs = _persist_all([sub.rechunk(chunk) for sub in subs])
     del subs
     disk = skimage.morphology.disk(element_size, dtype=bool)
@@ -1230,7 +1471,7 @@ def dask_get_granularity(
     element_size: int = 10,
     granular_spectrum_length: int = 16,
     *,
-    chunk: int = 1024,
+    chunk: int = 1536,
     channels_per_pass: int | None = None,
     channel_names: list[str] | None = None,
     labels: ArrayLike | None = None,
@@ -1301,10 +1542,12 @@ def dask_get_granularity(
         the background grid, as in cp_measure.
     :param granular_spectrum_length: Number of erosion steps, one column each.
     :param chunk: Block size on the subsampled grid: larger blocks mean fewer
-        reconstruction rounds, smaller ones more parallelism (later rounds
-        settle groups of up to 3 x 3 blocks in one task, so there should be
-        several groups per thread). Each block is a task with some fixed cost,
-        so blocks much smaller than the default (1024) cost more than they
+        block edges for floods to cross and fewer reconstruction rounds,
+        smaller ones more parallelism (later rounds settle groups of 3 x 3
+        blocks in one task for blocks up to 1024, 2 x 2 up to 1536, and single
+        blocks above that, so there should be several groups per thread). On a 32768 x 32768, two-channel image
+        (8192 x 8192 grid) on 10 threads, the default (1536) was 8% faster than
+        1024 and 3% faster than 2048; blocks of 512 or less cost more than they
         parallelize.
     :param channels_per_pass: Channels whose spectra are computed together, or
         ``None`` for the most that fit in memory.
@@ -1384,7 +1627,13 @@ def dask_get_granularity(
     ]
     if selected is not None and selected.size == 0:
         return dd.from_pandas(_empty_frame(columns, mask.dtype), npartitions=1)
-    channels = [pixels[c].astype(np.float64) for c in range(n_channels)]
+    # Kept in their own dtype (e.g. uint16) until the grid: the full-resolution
+    # image is read and resampled block by block, and float64 there would hold
+    # four times the bytes of uint16 in memory and between workers. Bilinear
+    # resampling computes in float64 either way (:func:`_interp`).
+    if pixels.dtype == bool:
+        pixels = pixels.astype(np.uint8)
+    channels = [pixels[c] for c in range(n_channels)]
     mask = mask.rechunk(channels[0].chunks)
     orig_shape = np.array(mask.shape)
 
@@ -1450,9 +1699,7 @@ def dask_get_granularity(
     # stats.
     used = [k for k, ps in enumerate(parts.of_block) if ps]
     split = {
-        k: dask.delayed(_split, nout=len(parts.of_block[k]))(
-            stats[k], parts.block_bounds(k)
-        )
+        k: stats[k] if len(parts.of_block[k]) == 1 else parts.call(k, _split, stats[k])
         for k in used
     }
     starts = _persist_all(
@@ -1505,6 +1752,7 @@ def dask_get_granularity(
             chunk,
         )
         grid_chunks = imgs[0].chunks
+        layouts = _piece_layouts(spans, grid_chunks)
         means = [None] * len(parts.labels)  # the previous step's
         # Spectrum: erosion by disk(1), then exact distributed reconstruction,
         # each step under the previous step's result (same values, smaller floods).
@@ -1529,9 +1777,14 @@ def dask_get_granularity(
             del prev_recs, done
             # Readback: per block with objects, its operator on its grid
             # pieces; per partition, the blocks' sums over its labels.
+            rec_blocks = [rec.to_delayed(optimize_graph=False) for rec in recs]
             pieces = {
-                k: dask.delayed(_apply_readback, nout=len(parts.of_block[k]))(
-                    readbacks[k], parts.block_bounds(k), *_grid_pieces(recs, spans[k])
+                k: parts.call(
+                    k,
+                    _apply_readback,
+                    readbacks[k],
+                    layouts[k],
+                    *_grid_blocks(rec_blocks, layouts[k]),
                 )
                 for k in used
             }
@@ -1543,7 +1796,7 @@ def dask_get_granularity(
             ]
             pending = [t[i] for i in range(2) for t in steps]
             names.append([f"Granularity_{g}{suffixes[c]}" for c in group])
-            del pieces, steps
+            del pieces, steps, rec_blocks
             n_blocks = len(grid_chunks[0]) * len(grid_chunks[1]) * len(group)
             logger.debug(
                 "Granularity channels %s step %d: %d reconstruction rounds, "
@@ -1554,7 +1807,9 @@ def dask_get_granularity(
                 work,
                 work / n_blocks,
             )
-        means = _collect_step(_persist_all(pending), values)  # the last readback
+        # The last readback; not optimized, like the readbacks persisted with
+        # each step's first round (see :func:`reconstruction`).
+        means = _collect_step(_persist_all(pending, optimize_graph=False), values)
         # Release this group's grids before the next group's background
         # subtraction: the memory plan counts only one group's grids at a time.
         del eros, recs, means, pending

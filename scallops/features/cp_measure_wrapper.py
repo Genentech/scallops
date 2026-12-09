@@ -8,25 +8,29 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
-from cp_measure.core.measurecolocalization import (
+
+# cp_measure's numba backends: same signatures, defaults and features as the NumPy
+# ones, with kernels that release the GIL, so blocks measured on several threads
+# of a worker run in parallel. Each call measures one image, which cp_measure runs
+# serially (its thread pool is only used for batches of images), so it adds no
+# threads of its own under dask.
+from cp_measure.core.numba._feret import get_feret
+from cp_measure.core.numba._sizeshape import get_sizeshape
+from cp_measure.core.numba.measurecolocalization import (
     get_correlation_costes,
     get_correlation_manders_fold,
     get_correlation_overlap,
     get_correlation_pearson,
     get_correlation_rwc,
 )
-from cp_measure.core.measuregranularity import get_granularity
-from cp_measure.core.measureobjectintensity import get_intensity
-from cp_measure.core.measureobjectintensitydistribution import (
+from cp_measure.core.numba.measuregranularity import get_granularity
+from cp_measure.core.numba.measureobjectintensity import get_intensity
+from cp_measure.core.numba.measureobjectintensitydistribution import (
     get_radial_distribution,
     get_radial_zernikes,
 )
-from cp_measure.core.measureobjectsizeshape import (
-    get_feret,
-    get_sizeshape,
-    get_zernike,
-)
-from cp_measure.core.measuretexture import get_texture
+from cp_measure.core.numba.measureobjectsizeshape import get_zernike
+from cp_measure.core.numba.measuretexture import get_texture
 from numpy.typing import NDArray
 
 
@@ -183,6 +187,9 @@ def _texture_rename(key, channel_names, c):
 
 def cp_texture(
     c: Sequence[int],
+    scale: int = 3,
+    gray_levels: int = 256,
+    *,
     channel_names: Sequence[str],
     label_image: NDArray,
     intensity_image: NDArray,
@@ -190,7 +197,12 @@ def cp_texture(
 ) -> dict[str, Any]:
     results = {}
     for j in range(len(c)):
-        results_ = get_texture(label_image, intensity_image[..., c[j]])
+        results_ = get_texture(
+            label_image,
+            intensity_image[..., c[j]],
+            scale=scale,
+            gray_levels=gray_levels,
+        )
         for key in results_:
             results[_texture_rename(key, channel_names, c[j])] = results_[key]
     return results

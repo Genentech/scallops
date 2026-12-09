@@ -495,13 +495,16 @@ def label_features(
         )
         for f in custom_dask_funcs:
             kwargs: dict[str, Any] = {}
+            pixels = intensity_image_dask
             if f.func.__name__ == "neighbors":
                 # halos are sized from boxes of every object in label_image
                 kwargs["bounding_boxes"] = all_bounding_boxes
+            elif f.func.__name__ == "get_granularity" and normalize:
+                pixels = _granularity_pixels(label_image, intensity_image, pixels)
             df = f(
                 channel_names=channel_names_,
                 label_image=label_image_dask,
-                intensity_image=intensity_image_dask,
+                intensity_image=pixels,
                 # Only objects_df's objects are measured (on the whole image).
                 labels=objects_df.index.values,
                 **kwargs,
@@ -514,6 +517,26 @@ def label_features(
     if len(results) > 1:
         df = df.join(results[1:])
     return df
+
+
+def _granularity_pixels(
+    label_image: da.Array | zarr.Array | NDArray,
+    intensity_image: da.Array | Sequence[zarr.Array | NDArray],
+    normalized: da.Array,
+) -> da.Array:
+    """The pixels granularity measures when ``normalize`` is set: unsigned
+    integer (or boolean) pixels as they are, since ``img_as_float`` only divides
+    them by their dtype's maximum and granularity's values are ratios that do
+    not change with the image's scale. Granularity then converts to float64 on
+    its downsampled grid, not at full resolution (a quarter of the bytes for
+    uint16). Other dtypes get ``normalized``: ``img_as_float`` also shifts signed
+    integers."""
+    _, raw = _whole_image_arrays(label_image, intensity_image, normalize=False)
+    if raw is not None and (
+        raw.dtype == bool or np.issubdtype(raw.dtype, np.unsignedinteger)
+    ):
+        return raw
+    return normalized
 
 
 def _as_dask(x: da.Array | zarr.Array | NDArray) -> da.Array:
