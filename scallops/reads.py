@@ -218,7 +218,7 @@ def make_encoding(
            [0., 0., 1.],
            [0., 0., 0.]])
 
-    :func:`decode_se`, :func:`decode_polar` and :func:`decode_em` call this
+    :func:`decode_se`, :func:`decode_polar` and :func:`decode_mixture` call this
     themselves when given ``dark_bases``, using ``spots.c`` as ``channel_bases``.
     Use at most one dark base: dark bases have identical rows and cannot be told
     apart, so the decoders raise an error for more.
@@ -2034,8 +2034,8 @@ def fit_base_mixture(
 
     if isinstance(fit_peak_quantile, str):
         raise ValueError(
-            f"fit_peak_quantile={fit_peak_quantile!r} is only supported by decode_em, "
-            "which has the barcodes to choose it with"
+            f"fit_peak_quantile={fit_peak_quantile!r} is only supported by "
+            "decode_mixture, which has the barcodes to choose it with"
         )
     candidates = np.arange(spots.sizes["read"])
     if fit_peak_quantile is not None and "peak" in spots.coords:
@@ -2267,7 +2267,7 @@ def _calls_to_strings(labels: NDArray, calls: NDArray) -> NDArray:
     return np.array(["".join(r) for r in labels[calls]], dtype=str)
 
 
-def _decode_em_chunk(
+def _decode_mixture_chunk(
     spots: NDArray,
     model: dict,
     meta_df: pd.DataFrame,
@@ -2412,7 +2412,7 @@ def _select_fit_peak_quantile(
             **encoding_kwargs,
             **quick,
         )
-        calls = decode_em(score_spots, model=m)["barcode"]
+        calls = decode_mixture(score_spots, model=m)["barcode"]
         n_t, n_d = int(calls.isin(tset).sum()), int(calls.isin(dset).sum())
         scores[q] = n_t - ratio * n_d
         logger.info(
@@ -2436,7 +2436,7 @@ def _select_fit_peak_quantile(
     return q_best, scores
 
 
-def decode_em(
+def decode_mixture(
     spots: xr.DataArray,
     barcodes: pd.DataFrame | None = None,
     encoding: NDArray | None = None,
@@ -2530,14 +2530,14 @@ def decode_em(
 
     .. code-block:: python
 
-        from scallops.reads import decode_em, fit_base_mixture, read_statistics
+        from scallops.reads import decode_mixture, fit_base_mixture, read_statistics
 
         # 3-color NIS-seq: A, T and C channels, G dark
-        reads = decode_em(spots, barcodes=barcodes, dark_bases=["G"])
+        reads = decode_mixture(spots, barcodes=barcodes, dark_bases=["G"])
 
         # 2-color: rows G (dark), T (ch1), A (both), C (ch0)
         E = [[0, 0], [0, 1], [1, 1], [1, 0]]
-        reads = decode_em(
+        reads = decode_mixture(
             spots_2col,
             barcodes=barcodes,
             encoding=E,
@@ -2548,7 +2548,7 @@ def decode_em(
         # fit once, inspect, and reuse
         model = fit_base_mixture(spots, dark_bases=["G"])
         print(dict(zip(model["base_labels"], model["pi"].mean(axis=0))))
-        reads = decode_em(spots, barcodes=barcodes, model=model)
+        reads = decode_mixture(spots, barcodes=barcodes, model=model)
         read_statistics(reads)
 
     :param spots: Spots DataArray with dims ``(read, t, c)``, with or without xtalk
@@ -2608,7 +2608,7 @@ def decode_em(
         if scores is not None:
             model["fit_peak_quantile"] = fit_kwargs["fit_peak_quantile"]
             model["fit_peak_quantile_scores"] = scores
-    return _decode(spots=spots, barcodes=barcodes, f=_decode_em_chunk, model=model)
+    return _decode(spots=spots, barcodes=barcodes, f=_decode_mixture_chunk, model=model)
 
 
 def _polar_thresholds_from_wcor(

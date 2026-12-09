@@ -165,9 +165,9 @@ def _create_reads_parser(subparsers, default_help):
     parser.add_argument(
         "--decoder",
         default="max",
-        choices=["max", "em", "polar", "se"],
-        help="Base calling method: `max` assigns the brightest channel, `em` fits a "
-        "mixture model, `polar` uses polar-coordinate classification, and `se` uses "
+        choices=["max", "mixture", "polar", "se"],
+        help="Base calling method: `max` assigns the brightest channel, `mixture` "
+        "fits a mixture model, `polar` uses polar-coordinate classification, and `se` uses "
         "the signed-encoding decoder.",
     )
     parser.add_argument(
@@ -179,8 +179,8 @@ def _create_reads_parser(subparsers, default_help):
         "chemistry or `A=100 T=010 C=001 G=000` for 3-color NIS-seq. At most one base "
         "may fire no channel. `--bases` then only labels the channels. Without "
         "`--encoding`, each channel is the base given in `--bases`. Bases that fire "
-        "several channels need `--decoder em`, `se`, or `polar` (2 channels only), "
-        "and turn off crosstalk correction.",
+        "several channels need `--decoder mixture`, `se`, or `polar` (2 channels "
+        "only), and turn off crosstalk correction.",
     )
     parser.add_argument(
         "--dark-base-threshold",

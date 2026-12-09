@@ -4,13 +4,13 @@ Release Notes
 
 * Unreleased
     * ``scallops pooled-sbs reads`` has a ``--decoder`` option to choose the base caller:
-      ``max`` (default, as before; ``decode_max``), ``em`` (``decode_em``), ``polar``
-      (``decode_polar``), or ``se`` (``decode_se``).
+      ``max`` (default, as before; ``decode_max``), ``mixture`` (``decode_mixture``),
+      ``polar`` (``decode_polar``), or ``se`` (``decode_se``).
       ``--encoding`` gives the channels each base fires, one bit per channel, so the
       command can decode 2-color data (``--encoding A=11 C=10 T=01 G=00``) and data with
       a base that fires no channel, such as 3-color NIS-seq
       (``--encoding A=100 T=010 C=001 G=000``). Bases that fire several channels need
-      ``--decoder em`` or ``se``, or ``polar`` with 2 channels only, and turn off
+      ``--decoder mixture`` or ``se``, or ``polar`` with 2 channels only, and turn off
       crosstalk correction. With
       ``--decoder max``, a cycle is called as the base that fires no channel when every
       channel is below ``--dark-base-threshold`` (default 0.2) times the spot's maximum
@@ -19,8 +19,8 @@ Release Notes
       ``--threshold-peaks auto`` picks the peak threshold: ``quality`` (as before) maximizes
       F1 against reads with high quality scores, and ``decoy`` uses the estimated rate of
       chance matches to the barcode library, measured with decoy barcodes. The default is
-      ``quality`` for ``--decoder max`` and ``decoy`` for ``em``, ``se``, and ``polar``,
-      whose quality scores are capped at Q60. ``--false-match-rate-criterion`` (``local``,
+      ``quality`` for ``--decoder max`` and ``decoy`` for ``mixture``, ``se``, and
+      ``polar``, whose quality scores are capped at Q60. ``--false-match-rate-criterion`` (``local``,
       the default, or ``overall``) and ``--max-false-match-rate`` (default 0.05 for
       ``local``, 0.01 for ``overall``) control the decoy threshold. The same method is
       available as ``scallops.spots.thresholds_from_decoys`` and
@@ -45,6 +45,10 @@ Release Notes
       of scallops' own implementation (built on mahotas). Columns are unchanged and values
       equal the previous ones up to rounding. Its optional parameters are ``scale`` and
       ``gray_levels``.
+    * Without ``--client`` or ``--dask-cluster``, ``scallops features`` gives each worker of
+      its local cluster up to 4 threads (and fewer workers) when computing ``intensity``,
+      ``intensitydistribution``, ``haralick`` or ``colocalization``, as it already did for
+      ``sizeshape`` and ``intensitydistributionzernike``: their numba kernels release the GIL.
     * The ``neighbors`` feature is also measured on the whole image, so its values equal cp-measure's on the whole
       image, whatever the chunks (before, each batch of objects was measured on a crop padded by 100 pixels).
     * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as

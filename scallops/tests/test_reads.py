@@ -19,8 +19,8 @@ from scallops.reads import (
     assign_barcodes_to_labels,
     channel_crosstalk_matrix,
     correct_mismatches,
-    decode_em,
     decode_max,
+    decode_mixture,
     decode_polar,
     decode_se,
     fit_base_mixture,
@@ -969,9 +969,9 @@ def test_thresholds_from_decoys_exact_matches_only():
             "--false-match-rate-criterion only apply",
         ),
         # default method: decoy for the non-max decoders, quality for max
-        ("auto", None, "em", None, 0.02, None),
+        ("auto", None, "mixture", None, 0.02, None),
         ("auto", None, "max", None, 0.02, "--max-false-match-rate only apply"),
-        ("50", None, "em", None, None, None),
+        ("50", None, "mixture", None, None, None),
     ],
 )
 def test_check_decoy_options(
@@ -1169,10 +1169,10 @@ def test_thresholds_from_decoys_grid_errors():
     "method, decoder, expected",
     [
         (None, "max", "quality"),
-        (None, "em", "decoy"),
+        (None, "mixture", "decoy"),
         (None, "se", "decoy"),
         (None, "polar", "decoy"),
-        ("quality", "em", "quality"),
+        ("quality", "mixture", "quality"),
         ("decoy", "max", "decoy"),
     ],
 )
@@ -1651,12 +1651,12 @@ def _calls(df):
 
 
 @pytest.mark.basecalls
-def test_decode_em_dark_base():
+def test_decode_mixture_dark_base():
     """Unsupervised EM recovers a dark base without a whitelist or other decoder."""
     E = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]])
     spots, truth = _simulate_spots(E, list("ATCG"))
     spots = spots.assign_coords(c=list("ATC"))
-    calls = _calls(decode_em(spots, dark_bases=["G"], n_restarts=2))
+    calls = _calls(decode_mixture(spots, dark_bases=["G"], n_restarts=2))
     assert np.mean(calls == truth) > 0.99  # 0.999
     assert np.mean(calls[truth == "G"] == "G") > 0.98  # 0.999
     assert np.mean((calls == truth).all(axis=1)) > 0.95  # 0.996
@@ -1666,29 +1666,29 @@ def test_decode_em_dark_base():
 
 
 @pytest.mark.basecalls
-def test_decode_em_non_orthogonal():
+def test_decode_mixture_non_orthogonal():
     """EM handles a 2-color encoding where A fires both channels and G is dark."""
     E = np.array([[0, 0], [0, 1], [1, 1], [1, 0]])
     labels = list("GTAC")
     spots, truth = _simulate_spots(E, labels, gains=[1, 0.6], seed=1)
-    calls = _calls(decode_em(spots, encoding=E, base_labels=labels, n_restarts=2))
+    calls = _calls(decode_mixture(spots, encoding=E, base_labels=labels, n_restarts=2))
     assert np.mean(calls == truth) > 0.98  # 0.993
 
 
 @pytest.mark.basecalls
-def test_decode_em_chunking_and_whitelist():
+def test_decode_mixture_chunking_and_whitelist():
     """Calls do not depend on Dask chunking, and barcodes are only used for matching."""
     E = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]])
     spots, truth = _simulate_spots(E, list("ATCG"), n=600)
     spots = spots.assign_coords(c=list("ATC"))
     model = fit_base_mixture(spots, dark_bases=["G"], n_restarts=2)
-    df = decode_em(spots, model=model)
+    df = decode_mixture(spots, model=model)
     chunked = spots.copy(data=da.from_array(spots.data, chunks=(100, -1, -1)))
-    df_dask = decode_em(chunked, model=model).compute()
+    df_dask = decode_mixture(chunked, model=model).compute()
     assert (df["barcode"].values == df_dask["barcode"].values).all()
 
     whitelist = pd.DataFrame({"barcode": ["".join(r) for r in truth[:50]]})
-    df_wl = decode_em(spots, barcodes=whitelist, model=model)
+    df_wl = decode_mixture(spots, barcodes=whitelist, model=model)
     assert (df["barcode"].values == df_wl["barcode"].values).all()
     assert df_wl["barcode_match"].iloc[:50].mean() > 0.8
 
@@ -1761,7 +1761,7 @@ def test_decode_max_dark_base_quality_unclipped():
 
 
 @pytest.mark.basecalls
-def test_decode_em_use_whitelist():
+def test_decode_mixture_use_whitelist():
     """Refitting on whitelist-matched reads keeps calls accurate and uses the matches."""
     E = np.array([[0, 0], [0, 1], [1, 1], [1, 0]])
     labels = list("GTAC")
@@ -1776,11 +1776,11 @@ def test_decode_em_use_whitelist():
     )
     assert len(model["n_whitelist_matched"]) > 0
     assert model["n_whitelist_matched"][-1] > 0.9 * len(truth) / 2  # most fit reads
-    calls = _calls(decode_em(spots, barcodes=whitelist, model=model))
+    calls = _calls(decode_mixture(spots, barcodes=whitelist, model=model))
     assert np.mean(calls == truth) > 0.98
 
     # use_whitelist passes the barcodes to the fit
-    df = decode_em(
+    df = decode_mixture(
         spots,
         barcodes=whitelist,
         encoding=E,
@@ -1792,7 +1792,7 @@ def test_decode_em_use_whitelist():
 
 
 @pytest.mark.basecalls
-def test_decode_em_crosstalk():
+def test_decode_mixture_crosstalk():
     """Uncorrected crosstalk is estimated and corrected; corrected spots are left as is."""
     E = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]])
     spots, truth = _simulate_spots(E, list("ATCG"), n=800)
@@ -1802,10 +1802,10 @@ def test_decode_em_crosstalk():
     mixed = spots.copy(data=spots.data @ M.T)
     model = fit_base_mixture(mixed, dark_bases=["G"], n_restarts=2)
     assert model["xtalk"] is not None
-    df = decode_em(mixed, model=model)
+    df = decode_mixture(mixed, model=model)
     assert np.mean(_calls(df) == truth) > 0.99
     chunked = mixed.copy(data=da.from_array(mixed.data, chunks=(100, -1, -1)))
-    df_dask = decode_em(chunked, model=model).compute()
+    df_dask = decode_mixture(chunked, model=model).compute()
     assert (df["barcode"].values == df_dask["barcode"].values).all()
 
     corrected = apply_channel_crosstalk_matrix(mixed, model["xtalk"])
@@ -2147,11 +2147,11 @@ def test_encoding_entry():
 @pytest.mark.parametrize(
     "encoding,decoder,match",
     [
-        ([("AB", (1, 1)), ("C", (1, 0))], "em", "single characters"),
-        ([("A", (1, 1)), ("A", (1, 0))], "em", "Duplicate"),
-        ([("A", (1, 1)), ("C", (1,))], "em", "bits"),
-        ([("A", (1, 0)), ("C", (1, 0))], "em", "different channels"),
-        ([("A", (1, 0)), ("G", (0, 0)), ("T", (0, 0))], "em", "no channel"),
+        ([("AB", (1, 1)), ("C", (1, 0))], "mixture", "single characters"),
+        ([("A", (1, 1)), ("A", (1, 0))], "mixture", "Duplicate"),
+        ([("A", (1, 1)), ("C", (1,))], "mixture", "bits"),
+        ([("A", (1, 0)), ("C", (1, 0))], "mixture", "different channels"),
+        ([("A", (1, 0)), ("G", (0, 0)), ("T", (0, 0))], "mixture", "no channel"),
         ([("A", (1, 1)), ("C", (1, 0))], "max", "at most one channel"),
         ([("A", (1, 0)), ("G", (0, 0))], "max", "every channel"),
     ],
@@ -2171,7 +2171,7 @@ def test_validate_encoding_polar_multichannel():
     encoding = [("A", (1, 1, 0)), ("C", (0, 1, 1)), ("T", (0, 0, 1)), ("G", (0, 0, 0))]
     with pytest.raises(ValueError, match="only with 2 channels"):
         _validate_encoding(encoding, n_channels=3, decoder="polar")
-    _validate_encoding(encoding, n_channels=3, decoder="em")
+    _validate_encoding(encoding, n_channels=3, decoder="mixture")
     orthogonal = [
         ("A", (1, 0, 0)),
         ("C", (0, 1, 0)),
@@ -2183,7 +2183,7 @@ def test_validate_encoding_polar_multichannel():
 
 
 @pytest.mark.basecalls
-@pytest.mark.parametrize("decoder", ["em", "polar", "se"])
+@pytest.mark.parametrize("decoder", ["mixture", "polar", "se"])
 def test_decode_reads_2_color(decoder):
     """The reads command decodes 2-color data given an encoding."""
     from scallops.cli.pooled_if_sbs import _decode_reads
@@ -2198,7 +2198,7 @@ def test_decode_reads_2_color(decoder):
 
 
 @pytest.mark.basecalls
-@pytest.mark.parametrize("decoder", ["max", "em", "polar", "se"])
+@pytest.mark.parametrize("decoder", ["max", "mixture", "polar", "se"])
 def test_decode_reads_dark_base(decoder):
     """3-color data with a base that fires no channel, channels not in base order."""
     from scallops.cli.pooled_if_sbs import _decode_reads
@@ -2219,7 +2219,7 @@ def test_decode_reads_dark_base(decoder):
 
 @pytest.mark.basecalls
 @pytest.mark.parametrize("use_dask", [False, True])
-def test_decode_em_no_reads(use_dask):
+def test_decode_mixture_no_reads(use_dask):
     """An image with no spots gives an empty reads data frame, as decode_max does."""
     x = np.zeros((0, 4, 4))
     spots = xr.DataArray(
@@ -2228,7 +2228,7 @@ def test_decode_em_no_reads(use_dask):
         coords={"read": np.arange(0), "peak": ("read", np.zeros(0)), "c": list("GTAC")},
     )
     barcodes = pd.DataFrame({"barcode": ["GTAC"]})
-    reads = decode_em(spots, barcodes=barcodes)
+    reads = decode_mixture(spots, barcodes=barcodes)
     expected = decode_max(spots, barcodes=barcodes)
     if use_dask:
         reads, expected = reads.compute(), expected.compute()
@@ -2513,7 +2513,7 @@ def noisy_library():
 
 
 @pytest.mark.basecalls
-def test_decode_em_auto_fit_peak_quantile(noisy_library, caplog):
+def test_decode_mixture_auto_fit_peak_quantile(noisy_library, caplog):
     """fit_peak_quantile='auto' picks a candidate quantile by whitelist matches
     beyond decoy matches, and calls at least as many reads correctly as 0.5."""
     from scallops.reads import _AUTO_FIT_QUANTILES
@@ -2522,9 +2522,9 @@ def test_decode_em_auto_fit_peak_quantile(noisy_library, caplog):
     barcodes = pd.DataFrame({"barcode": library})
     kw = dict(barcodes=barcodes, dark_bases=["G"], n_restarts=2)
     with caplog.at_level("INFO", logger="scallops"):
-        auto = decode_em(spots, fit_peak_quantile="auto", **kw)
+        auto = decode_mixture(spots, fit_peak_quantile="auto", **kw)
     assert "Selected fit_peak_quantile" in caplog.text
-    fixed = decode_em(spots, **kw)
+    fixed = decode_mixture(spots, **kw)
     n_auto = (auto["barcode"].values[is_real] == true_bc[is_real]).sum()
     n_fixed = (fixed["barcode"].values[is_real] == true_bc[is_real]).sum()
     assert n_auto >= 0.98 * n_fixed
@@ -2532,11 +2532,11 @@ def test_decode_em_auto_fit_peak_quantile(noisy_library, caplog):
     model = fit_base_mixture(spots, dark_bases=["G"], n_restarts=2)
     assert "fit_peak_quantile_scores" not in model
     with pytest.raises(ValueError, match="needs barcodes"):
-        decode_em(spots, dark_bases=["G"], fit_peak_quantile="auto")
-    with pytest.raises(ValueError, match="only supported by decode_em"):
+        decode_mixture(spots, dark_bases=["G"], fit_peak_quantile="auto")
+    with pytest.raises(ValueError, match="only supported by decode_mixture"):
         fit_base_mixture(spots, dark_bases=["G"], fit_peak_quantile="auto")
     with pytest.raises(ValueError, match="must be a number"):
-        decode_em(spots, fit_peak_quantile="best", **kw)
+        decode_mixture(spots, fit_peak_quantile="best", **kw)
     assert set(_AUTO_FIT_QUANTILES) >= {0.5}
 
 
@@ -2570,7 +2570,7 @@ def _stub_auto_search(monkeypatch, n_matches, n_reads=3000, T=8, seed=0):
         )
 
     monkeypatch.setattr(reads, "fit_base_mixture", fake_fit)
-    monkeypatch.setattr(reads, "decode_em", fake_decode)
+    monkeypatch.setattr(reads, "decode_mixture", fake_decode)
     return spots, whitelist, fits
 
 

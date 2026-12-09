@@ -850,19 +850,19 @@ def thresholds_from_decoys(
         by chance.
     :param column: Column of `df_reads` to threshold, higher meaning more likely a
         real read (default ``peak``). For example, ``Q_min`` with
-        :func:`~scallops.reads.decode_em`, whose quality scores separate false
+        :func:`~scallops.reads.decode_mixture`, whose quality scores separate false
         matches better than peak among reads with signal, though they cannot remove
         spots without signal, which it calls as the dark base with high quality.
         The score must not depend on the library (for example, quality scores from
-        ``decode_em(..., use_whitelist=True)``), or library and decoy matches are not
-        comparable. All mentions of peak below refer to this column.
+        ``decode_mixture(..., use_whitelist=True)``), or library and decoy matches are
+        not comparable. All mentions of peak below refer to this column.
     :param filter_column: A second score to threshold, for a grid of thresholds on
         both. For each cut on it (all reads, then its `filter_quantiles`), the reads
         with a score above the cut get their own thresholds on `column`, as if they
         were the only reads; reads are matched to the library and decoys once. For
         example, ``column="Q_min", filter_column="peak"`` with
-        :func:`~scallops.reads.decode_em`: the peak cut removes spots without signal
-        and dim junk, and ``Q_min`` removes ambiguous calls. The same requirements as
+        :func:`~scallops.reads.decode_mixture`: the peak cut removes spots without
+        signal and dim junk, and ``Q_min`` removes ambiguous calls. The same requirements as
         for `column` apply. :func:`select_threshold_from_decoys` then chooses the
         pair that keeps the most estimated true library matches. Choosing the best of
         many pairs on the same reads makes the chosen pair's estimated rate somewhat
@@ -904,7 +904,7 @@ def thresholds_from_decoys(
 
         .. code-block:: python
 
-            from scallops.reads import decode_em, decode_max
+            from scallops.reads import decode_mixture, decode_max
             from scallops.spots import (
                 thresholds_from_decoys,
                 select_threshold_from_decoys,
@@ -917,8 +917,8 @@ def thresholds_from_decoys(
             selected = select_threshold_from_decoys(thresholds)
             threshold = None if selected is None else selected["threshold"]
 
-            # decode_em: a grid of peak cuts and Q_min thresholds
-            reads = decode_em(spots, barcodes=barcodes, dark_bases=["G"])
+            # decode_mixture: a grid of peak cuts and Q_min thresholds
+            reads = decode_mixture(spots, barcodes=barcodes, dark_bases=["G"])
             grid = thresholds_from_decoys(
                 reads.query("label > 0"),
                 barcodes["barcode"],

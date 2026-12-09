@@ -414,7 +414,7 @@ def test_reads_nuclei_labels(tmp_path):
         )
 
     reads_max = pd.read_parquet(os.path.join(reads1, "reads"))
-    for decoder in ["em", "polar", "se"]:
+    for decoder in ["mixture", "polar", "se"]:
         reads_decoder = str(tmp_path / f"reads-{decoder}")
         subprocess.check_call(
             [
@@ -456,7 +456,7 @@ def test_reads_nuclei_labels(tmp_path):
         spot_detection_dark_args.index("--output=" + spot_detect_zarr)
     ] = "--output=" + spot_detect_dark_zarr
     subprocess.check_call(spot_detection_dark_args)
-    for decoder in ["max", "em", "polar", "se"]:
+    for decoder in ["max", "mixture", "polar", "se"]:
         reads_decoder = str(tmp_path / f"reads-dark-{decoder}")
         subprocess.check_call(
             [
@@ -521,7 +521,7 @@ def test_reads_nuclei_labels(tmp_path):
     assert len(pd.read_parquet(os.path.join(reads_decoy, "labels"))) > 0
 
     reads_max = pd.read_parquet(os.path.join(reads1, "reads"))
-    for decoder in ["em", "polar", "se"]:
+    for decoder in ["mixture", "polar", "se"]:
         reads_decoder = str(tmp_path / f"reads-{decoder}")
         subprocess.check_call(
             [
@@ -563,7 +563,7 @@ def test_reads_nuclei_labels(tmp_path):
         spot_detection_dark_args.index("--output=" + spot_detect_zarr)
     ] = "--output=" + spot_detect_dark_zarr
     subprocess.check_call(spot_detection_dark_args)
-    for decoder in ["max", "em", "polar", "se"]:
+    for decoder in ["max", "mixture", "polar", "se"]:
         reads_decoder = str(tmp_path / f"reads-dark-{decoder}")
         subprocess.check_call(
             [

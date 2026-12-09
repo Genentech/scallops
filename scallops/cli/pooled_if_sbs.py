@@ -60,8 +60,8 @@ from scallops.reads import (
     barcode_to_prefix,
     channel_crosstalk_matrix,
     correct_mismatches,
-    decode_em,
     decode_max,
+    decode_mixture,
     decode_polar,
     decode_se,
     filter_low_complexity_reads,
@@ -871,7 +871,7 @@ def _validate_encoding(
         if any(sum(bits) > 1 for _, bits in encoding):
             raise ValueError(
                 "The max decoder needs every base to fire at most one channel; use "
-                "--decoder em, se, or polar"
+                "--decoder mixture, se, or polar"
             )
         if any(sum(column) == 0 for column in zip(*(bits for _, bits in encoding))):
             raise ValueError("The max decoder needs a base for every channel")
@@ -879,14 +879,14 @@ def _validate_encoding(
         if any(sum(bits) > 1 for _, bits in encoding):
             raise ValueError(
                 "The polar decoder supports bases that fire several channels only with "
-                "2 channels; use --decoder em or se"
+                "2 channels; use --decoder mixture or se"
             )
 
 
 def _decode_reads(
     spots: xr.DataArray,
     barcodes: pd.DataFrame,
-    decoder: Literal["max", "em", "polar", "se"],
+    decoder: Literal["max", "mixture", "polar", "se"],
     encoding: list[tuple[str, tuple[int, ...]]] | None = None,
     dark_base_threshold: float = 0.2,
 ) -> pd.DataFrame | dd.DataFrame:
@@ -894,7 +894,7 @@ def _decode_reads(
 
     :param spots: Intensities (read, t, c).
     :param barcodes: Barcodes with column ``barcode``.
-    :param decoder: "max", "em", "polar", or "se".
+    :param decoder: "max", "mixture", "polar", or "se".
     :param encoding: ``(base, bits)`` pairs giving the channels each base fires.
         None means each channel is the base named by ``spots.c``.
     :param dark_base_threshold: For "max", call the base that fires no channel when
@@ -922,7 +922,7 @@ def _decode_reads(
             spots = spots.assign_coords(c=channel_bases)
         return decode_max(spots, barcodes=barcodes, thresholded_bases=thresholded_bases)
     decode_funcs: dict[str, Callable[..., pd.DataFrame | dd.DataFrame]] = dict(
-        em=decode_em, polar=decode_polar, se=decode_se
+        mixture=decode_mixture, polar=decode_polar, se=decode_se
     )
     if decoder not in decode_funcs:
         raise ValueError(f"Unknown decoder: {decoder}")
@@ -961,7 +961,7 @@ def reads_pipeline(
     crosstalk_n_reads: int = 500000,
     read_chunk_size: int | Literal["auto"] | None = "auto",
     crosstalk_min_unique_bases: int = 1,
-    decoder: Literal["max", "em", "polar", "se"] = "max",
+    decoder: Literal["max", "mixture", "polar", "se"] = "max",
     encoding: list[tuple[str, tuple[int, ...]]] | None = None,
     dark_base_threshold: float = 0.2,
     threshold_peaks_method: Literal["quality", "decoy"] | None = None,
@@ -1004,7 +1004,7 @@ def reads_pipeline(
     :param crosstalk_min_unique_bases: Exclude reads from crosstalk estimation whose
         called bases take fewer than this many distinct values across cycles.
     :param decoder: Base calling method: "max" (:func:`~scallops.reads.decode_max`),
-        "em" (:func:`~scallops.reads.decode_em`), "polar"
+        "mixture" (:func:`~scallops.reads.decode_mixture`), "polar"
         (:func:`~scallops.reads.decode_polar`), or "se"
         (:func:`~scallops.reads.decode_se`).
     :param encoding: ``(base, bits)`` pairs giving the channels each base fires, one
@@ -1431,7 +1431,7 @@ def _resolve_threshold_peaks_method(
     """Return the peak threshold method, defaulting by decoder.
 
     The "quality" method counts reads with Q_mean >= 60 as good, which is the Q cap of
-    the "em", "se", and "polar" decoders, so their default is "decoy".
+    the "mixture", "se", and "polar" decoders, so their default is "decoy".
 
     :param method: Method given by the user, or None for the default.
     :param decoder: Decoder name.
