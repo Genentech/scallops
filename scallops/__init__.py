@@ -27,6 +27,20 @@ def _drop_unclosed_aiohttp(record: logging.LogRecord) -> bool:
     )
 
 
+def _drop_shuffle_lifecycle(record: logging.LogRecord) -> bool:
+    # distributed logs a warning every time a P2P shuffle (e.g. a rechunk) starts and
+    # again when it is deactivated after finishing; keep the plugin's other warnings
+    # (restarts, failed broadcasts), which flag real problems
+    msg = record.getMessage()
+    return not (
+        msg.startswith("Shuffle ")
+        and (" initialized by task " in msg or " deactivated due to stimulus " in msg)
+    )
+
+
 logging.getLogger("asyncio").addFilter(_drop_unclosed_aiohttp)
+logging.getLogger("distributed.shuffle._scheduler_plugin").addFilter(
+    _drop_shuffle_lifecycle
+)
 anndata.settings.auto_shard_zarr_v3 = False
 zarr.config.set({"array.rectilinear_chunks": True})
