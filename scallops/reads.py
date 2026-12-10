@@ -13,6 +13,7 @@ import itertools
 import logging
 import math
 import random
+import warnings
 from collections.abc import Callable, Sequence
 from functools import cache
 from itertools import product
@@ -1782,6 +1783,133 @@ def _em_posterior_signal(
     return post, u
 
 
+def _adjacent_cycles(cycles: Sequence[int] | NDArray) -> NDArray:
+    """Whether each cycle follows the previous one, ``(t - 1,)``.
+
+    Cycles that are not consecutive (a cycle that was not imaged) carry nothing
+    over between them.  Cycle labels that are not integers are taken as
+    consecutive.
+    """
+    cycles = np.asarray(cycles)
+    try:
+        return np.diff(cycles.astype(int)) == 1
+    except (TypeError, ValueError):
+        return np.ones(max(len(cycles) - 1, 0), dtype=bool)
+
+
+def _phasing_unmix(cycles: Sequence[int] | NDArray, p: float, q: float) -> NDArray:
+    """``(t, t)`` matrix that removes first-order carryover between cycles.
+
+    Under carryover, cycle ``t`` keeps ``1 - p - q`` of its own base and receives
+    ``p`` from the base at ``t - 1`` (phasing) and ``q`` from the base at ``t + 1``
+    (pre-phasing): the cycles of each channel are mixed by the tridiagonal matrix
+    ``M``.  Cycles that are not consecutive (a cycle that was not imaged) are not
+    mixed.  The rows of ``M`` are normalized to sum to 1 before inverting, so a
+    constant background passes through unchanged (rows without a neighbor would
+    otherwise sum to less than 1), and the overall scale, which the per-read levels
+    absorb, is kept.
+
+    :param cycles: Cycle numbers, e.g. the ``t`` coordinate of the spots.
+    :return: ``M^{-1}``, applied to a read's ``(t, c)`` intensities as
+        ``unmix @ x`` (see :func:`_apply_unmix`).
+    """
+    n = len(cycles)
+    adjacent = _adjacent_cycles(cycles)
+    M = (1 - p - q) * np.eye(n)
+    M += np.diag(np.where(adjacent, p, 0.0), k=-1)
+    M += np.diag(np.where(adjacent, q, 0.0), k=1)
+    M /= M.sum(axis=1, keepdims=True)
+    return np.linalg.inv(M)
+
+
+def _apply_unmix(unmix: NDArray, x: NDArray) -> NDArray:
+    """Apply :func:`_phasing_unmix` to ``(read, t, c)`` intensities."""
+    return np.einsum("st,rtc->rsc", unmix, x)
+
+
+def _em_on_level(model: dict) -> NDArray:
+    """``(base, c)`` mean normalized signal of each base's on channels (0 if off)."""
+    E = model["encoding"]
+    sd = np.asarray(model["sd"], dtype=float)
+    if "cov" in model:
+        sd = np.sqrt(np.diagonal(np.asarray(model["cov"], dtype=float), 0, 1, 2))
+    return np.where(E > 0, np.exp(np.asarray(model["mu"], dtype=float) + sd**2 / 2), 0)
+
+
+def _em_carryover(
+    u: NDArray, calls: NDArray, model: dict, cycles: Sequence[int] | NDArray
+) -> tuple[float, float, int, int]:
+    """Phasing and pre-phasing from the normalized signal and calls of a model.
+
+    The generalization of :func:`estimate_phasing` to any encoding, on the
+    normalized signal ``u``, which already has each read's background removed and
+    is divided by its brightness.  For each cycle, channel and current base, the
+    signal of channels fired by the previous base but not by the current or next
+    base, minus the median of channels fired by none of the three, is divided by the
+    previous base's on level in the channel (from the model); the median of these
+    is the phasing of the group.  Pre-phasing uses the next base.  Groups are
+    averaged with weights equal to their number of values, and the estimates are
+    rescaled to fractions of the read's total signal, since the on level was
+    measured on signal that kept ``1 - p - q`` of it.
+
+    :param u: ``(read, t, c)`` normalized signal.
+    :param calls: ``(read, t)`` base indices.
+    :param cycles: Cycle numbers; a cycle's neighbor is used only if consecutive.
+    :return: ``(p, q, n_p, n_q)``: the estimates (NaN without values) and the
+        number of values each was estimated from.
+    """
+    E = model["encoding"] > 0
+    level = _em_on_level(model)  # (base, c)
+    n, T, C = u.shape
+    adj = _adjacent_cycles(cycles)[np.newaxis, :, np.newaxis]
+    on = E[calls]  # (read, t, c)
+    prev = np.zeros_like(on)
+    prev[:, 1:] = on[:, :-1]
+    nxt = np.zeros_like(on)
+    nxt[:, :-1] = on[:, 1:]
+    control = ~on & ~prev & ~nxt
+    # a neighbor across a gap fires nothing in its own right, and is not a control
+    has_prev = np.zeros((1, T, 1), dtype=bool)
+    has_prev[:, 1:] = adj
+    has_next = np.zeros((1, T, 1), dtype=bool)
+    has_next[:, :-1] = adj
+    control &= (has_prev | (np.arange(T) == 0)[None, :, None]) & (
+        has_next | (np.arange(T) == T - 1)[None, :, None]
+    )
+    prev &= has_prev
+    nxt &= has_next
+    calls_prev = np.zeros_like(calls)
+    calls_prev[:, 1:] = calls[:, :-1]
+    calls_next = np.zeros_like(calls)
+    calls_next[:, :-1] = calls[:, 1:]
+
+    def offset(mask: NDArray, neighbor: NDArray) -> tuple[float, int]:
+        estimates: list[float] = []
+        counts: list[int] = []
+        for t in range(T):
+            for b in range(len(E)):
+                rows = calls[:, t] == b
+                if not rows.any():
+                    continue
+                for c in range(C):
+                    m = rows & mask[:, t, c]
+                    ref = rows & control[:, t, c]
+                    if not m.any() or not ref.any():
+                        continue
+                    lvl = level[neighbor[m, t], c]
+                    v = (u[m, t, c] - np.median(u[ref, t, c])) / lvl
+                    estimates.append(float(np.median(v)))
+                    counts.append(int(m.sum()))
+        if not counts:
+            return np.nan, 0
+        return float(np.average(estimates, weights=counts)), int(sum(counts))
+
+    p, n_p = offset(prev & ~on & ~nxt, calls_prev)
+    q, n_q = offset(nxt & ~on & ~prev, calls_next)
+    scale = 1 + np.nan_to_num(p) + np.nan_to_num(q)
+    return p / scale, q / scale, n_p, n_q
+
+
 def _em_prepare(
     x: NDArray,
     E: NDArray,
@@ -1789,11 +1917,15 @@ def _em_prepare(
     xtalk_tol: float | None,
     min_snr: float,
     min_gap: float,
+    unmix: NDArray | None = None,
 ) -> tuple[NDArray, NDArray | None, NDArray, NDArray, NDArray, NDArray, NDArray]:
-    """Crosstalk, per-cycle gain, global scale and initial levels of the fit reads.
+    """Crosstalk, per-cycle gain, carryover, global scale and initial levels of the
+    fit reads.
 
     :param x: ``(read, t, c)`` raw intensities of the fit reads.
     :param phi: Fraction of bases that fire each channel.
+    :param unmix: ``(t, t)`` matrix from :func:`_phasing_unmix` applied to each
+        read's cycles after the gain, or ``None``.
     :return: ``(x, xtalk, gain, S, k_low, b0, s0)``: the intensities corrected for
         crosstalk (``xtalk``, ``None`` if not corrected) and gain, the global scale,
         the number of low cycles per channel used for the background, and the
@@ -1811,6 +1943,8 @@ def _em_prepare(
             x = x @ w.T
     gain = _em_cycle_gain(x)
     x = x / gain[np.newaxis]
+    if unmix is not None:
+        x = _apply_unmix(unmix, x)
     S = _em_global_scale(x, min_snr)
     # background from about half the cycles the encoding expects to be off
     k_low = np.maximum(1, np.floor(T * (1 - phi) / 2)).astype(int)
@@ -1879,6 +2013,7 @@ def fit_base_mixture(
     whitelist: Sequence[str] | None = None,
     n_whitelist_rounds: int = 3,
     xtalk_tol: float | None = 0.15,
+    phasing: tuple[float, float] | Literal["auto"] | None = None,
     seed: int = 0,
 ) -> dict:
     """Fit an unsupervised model of log P(signal | base), without a whitelist or calls.
@@ -1965,6 +2100,21 @@ def fit_base_mixture(
       way whatever else the read contains; ``"channel"`` estimates it per channel
       (:func:`_em_update_levels`).  Calls repeat the same
       refinement per read, so they do not depend on Dask chunking.
+    * **Carryover** (``phasing``): signal carried over from the neighboring cycles,
+      by phasing (molecules a cycle behind), pre-phasing (a cycle ahead) or dye
+      left over from incomplete cleavage.  Under first-order carryover, cycle
+      :math:`t` keeps :math:`1 - p - q` of its base's signal and receives
+      :math:`p` of the previous cycle's and :math:`q` of the next cycle's, so each
+      channel's cycles are mixed by a tridiagonal matrix :math:`M`.  With
+      ``phasing``, every read is multiplied by :math:`M^{-1}` after the gain, in
+      fitting and calling (cycles that are not consecutive, such as either side of
+      a cycle that was not imaged, are not mixed).  With ``phasing="auto"``, a
+      model is fit without correction, ``p`` and ``q`` are estimated from its calls
+      on the fit reads, and the model is fit again on corrected spots; this is
+      repeated once more on what is left (see :func:`_fit_base_mixture_phasing`).
+      A correction that leaves more than a tenth fewer fit reads called
+      confidently in every cycle is undone, which happens when the fit reads are
+      mostly not reads.
 
     :param spots: Spots DataArray with dims ``(read, t, c)``, with or without xtalk
         correction (see ``xtalk_tol``).
@@ -2017,18 +2167,30 @@ def fit_base_mixture(
         relative to its diagonal, that is left uncorrected; ``None`` to never
         correct.  On the scallops test data, corrected spots measure 0.03 to 0.06
         and uncorrected spots 0.43 to 0.55.  Ignored for non-orthogonal encodings.
+    :param phasing: Carryover to correct (see **Carryover**): ``(p, q)``, the
+        fractions of a read's signal carried over from the previous cycle
+        (phasing) and the next cycle (pre-phasing), ``"auto"`` to estimate them,
+        or ``None`` (default) for no correction.  Fitting with ``"auto"`` takes
+        about three times as long.
     :param seed: Random seed for read sampling and jitter.
     :return: Model dict with per-base, per-channel ``mu`` and ``sd`` (log space for
         on states), per-base ``cov`` and ``t_dof`` with ``covariance="full"``,
         per-cycle base frequencies ``pi`` ``(t, base)``, the crosstalk matrix
-        ``xtalk`` applied to the spots (``None`` if not corrected), the per-cycle
-        ``gain``, level parameters ``S``, ``k_low``, ``min_snr``, ``min_gap``, ``n0``,
+        ``xtalk`` applied to the spots (``None`` if not corrected), the corrected
+        carryover ``phasing`` (``(p, q)`` or ``None``) and its matrix ``unmix``
+        (:math:`M^{-1}`), with ``phasing="auto"`` the estimates of every round in
+        ``phasing_estimate``, the per-cycle ``gain``, level parameters ``S``, ``k_low``, ``min_snr``, ``min_gap``, ``n0``,
         ``n_rescale``, ``read_scale``, ``outlier``, the ``encoding`` and
         ``base_labels``, the mean log-likelihood ``loglik``, and the number of
         whitelist-matched fit reads per refit, ``n_whitelist_matched``.
     """
     from sklearn.mixture import GaussianMixture
 
+    if isinstance(phasing, str):
+        if phasing != "auto":
+            raise ValueError(f"phasing must be a pair, None or 'auto', got {phasing!r}")
+        args = {k: v for k, v in locals().items() if k != "GaussianMixture"}
+        return _fit_base_mixture_phasing(args)
     E, labels = _resolve_encoding(spots, encoding, base_labels, dark_bases)
     if len(np.unique(E, axis=0)) != len(E):
         raise ValueError(
@@ -2043,21 +2205,17 @@ def fit_base_mixture(
             f"fit_peak_quantile={fit_peak_quantile!r} is only supported by "
             "decode_mixture, which has the barcodes to choose it with"
         )
-    candidates = np.arange(spots.sizes["read"])
-    if fit_peak_quantile is not None and "peak" in spots.coords:
-        peak = np.asarray(spots["peak"].values)
-        candidates = np.flatnonzero(peak >= np.quantile(peak, fit_peak_quantile))
-    rs = random.Random(seed)
-    sample = np.sort(rs.sample(list(candidates), min(n_reads, len(candidates))))
-    sp = spots.isel(read=sample).data
-    if isinstance(sp, da.Array):
-        sp = sp.compute()
+    sp = _em_fit_sample(spots, fit_peak_quantile, n_reads, seed)
     # not clipped at 0: values pushed negative by xtalk correction are off-state
     # noise, and clipping them would pile them into a spike the off state collapses on
     x = np.asarray(sp, dtype=float)
     T = x.shape[1]
+    unmix = None
+    if phasing is not None:
+        phasing = (max(float(phasing[0]), 0.0), max(float(phasing[1]), 0.0))
+        unmix = _phasing_unmix(spots.t.values, *phasing)
     x, xtalk, gain, S, k_low, b0, s0 = _em_prepare(
-        x, E, phi, xtalk_tol, min_snr, min_gap
+        x, E, phi, xtalk_tol, min_snr, min_gap, unmix
     )
     if fit_max_base_fraction is not None:
         dominant = _em_dominant_fraction(_em_signal(x, b0, s0), E)
@@ -2072,7 +2230,13 @@ def fit_base_mixture(
                 f"more than {fit_max_base_fraction:.0%} of cycles"
             )
             x, xtalk, gain, S, k_low, b0, s0 = _em_prepare(
-                np.asarray(sp, dtype=float)[keep], E, phi, xtalk_tol, min_snr, min_gap
+                np.asarray(sp, dtype=float)[keep],
+                E,
+                phi,
+                xtalk_tol,
+                min_snr,
+                min_gap,
+                unmix,
             )
         elif n_drop:
             logger.warning(
@@ -2172,6 +2336,8 @@ def fit_base_mixture(
         S=S,
         gain=gain,
         xtalk=xtalk,
+        phasing=phasing,
+        unmix=unmix,
         min_snr=min_snr,
         min_gap=min_gap,
         n0=n0,
@@ -2255,6 +2421,129 @@ def fit_base_mixture(
     return best
 
 
+def _em_fit_sample(
+    spots: xr.DataArray, fit_peak_quantile: float | None, n_reads: int, seed: int
+) -> NDArray:
+    """``(read, t, c)`` intensities of the fit reads of :func:`fit_base_mixture`."""
+    candidates = np.arange(spots.sizes["read"])
+    if fit_peak_quantile is not None and "peak" in spots.coords:
+        peak = np.asarray(spots["peak"].values)
+        candidates = np.flatnonzero(peak >= np.quantile(peak, fit_peak_quantile))
+    rs = random.Random(seed)
+    sample = np.sort(rs.sample(list(candidates), min(n_reads, len(candidates))))
+    sp = spots.isel(read=sample).data
+    if isinstance(sp, da.Array):
+        sp = sp.compute()
+    return np.asarray(sp)
+
+
+def _em_correct(x: NDArray, model: dict) -> NDArray:
+    """Raw ``(read, t, c)`` intensities corrected as the model's fit reads were:
+    crosstalk, per-cycle gain and carryover."""
+    x = np.asarray(x, dtype=float)
+    if model.get("xtalk") is not None:
+        x = x @ model["xtalk"].T
+    x = x / model["gain"][np.newaxis]
+    if model.get("unmix") is not None:
+        x = _apply_unmix(model["unmix"], x)
+    return x
+
+
+_PHASING_MIN_POST = 0.5  # reads used to estimate carryover: every call at least this
+_PHASING_ROUNDS = 2  # most rounds of carryover estimation and refitting
+_PHASING_TOL = 0.005  # change in p or q below which no further round is run
+_PHASING_MAX = 0.4  # largest p + q corrected
+_PHASING_MAX_CONFIDENT_DROP = 0.1  # fraction of confident reads a round may lose
+
+
+def _fit_base_mixture_phasing(args: dict) -> dict:
+    """:func:`fit_base_mixture` with ``phasing="auto"``.
+
+    A model is fit without carryover correction, carryover is estimated from its
+    calls on the fit reads (:func:`_em_carryover`), using the *confident* reads
+    whose every call has posterior at least :data:`_PHASING_MIN_POST`, and the model
+    is fit again on spots corrected for it.  The estimate from a model's own calls
+    falls short of the carryover (one round leaves about a tenth to a fifth of it),
+    so this is repeated up to :data:`_PHASING_ROUNDS` times, each round adding the
+    carryover left in the corrected spots to the estimate.  On corrected spots the
+    estimate overstates what is left (on simulated spots, the carryover left after
+    correcting 20 % too little is 1.5 to 1.8 times the 20 %), so with large
+    carryover the second round overshoots: on simulated spots with p + q = 0.3, by
+    about a tenth.  Adding only part of it would avoid that, but on real data the
+    correction that maps the most reads is at or above the estimate (often 1.3 to 2
+    times it), so the full amount is added.  It stops early when a
+    round would change p and q by less than :data:`_PHASING_TOL`, and p + q is
+    capped at :data:`_PHASING_MAX`.
+
+    A correction is kept only if it does not lose more than
+    :data:`_PHASING_MAX_CONFIDENT_DROP` of the confident reads; otherwise the
+    previous model is returned.  When the fit reads are mostly not reads, the
+    estimate keeps growing round after round (on a sparse PERISCOPE crop, from 0.10
+    to 0.19), and the correction then costs about a third of the confident reads,
+    while a real correction changes their number by at most a few percent.
+    """
+    sp = _em_fit_sample(
+        args["spots"], args["fit_peak_quantile"], args["n_reads"], args["seed"]
+    )
+    cycles = args["spots"].t.values
+    model = fit_base_mixture(**{**args, "phasing": None})
+    total = np.zeros(2)
+    rounds: list[dict] = []
+    prev: tuple[dict, NDArray, int] | None = None  # model, total, confident reads
+    for i in range(_PHASING_ROUNDS + 1):
+        x = _em_correct(sp, model).astype(np.float32)
+        post, u = _em_posterior_signal(x, model, model["n_rescale"])
+        keep = post.max(axis=-1).min(axis=1) >= _PHASING_MIN_POST
+        n_confident = int(keep.sum())
+        if (
+            prev is not None
+            and n_confident < (1 - _PHASING_MAX_CONFIDENT_DROP) * (prev[2])
+        ):
+            logger.warning(
+                f"Correcting carryover of {total[0]:.3f}, {total[1]:.3f} leaves "
+                f"{n_confident:,} instead of {prev[2]:,} confident fit reads; "
+                f"keeping {prev[1][0]:.3f}, {prev[1][1]:.3f}"
+            )
+            model, total = prev[0], prev[1]
+            rounds[-1]["rejected"] = True
+            break
+        if i == _PHASING_ROUNDS:
+            break
+        p, q, n_p, n_q = _em_carryover(
+            u[keep], post[keep].argmax(axis=-1), model, cycles
+        )
+        rounds.append(
+            dict(
+                phasing=p,
+                prephasing=q,
+                n_phasing=n_p,
+                n_prephasing=n_q,
+                n_reads=n_confident,
+                rejected=False,
+            )
+        )
+        if not (np.isfinite(p) and np.isfinite(q)):
+            logger.warning("Could not estimate carryover; not correcting it further")
+            break
+        # negative carryover is noise: totals are floored at 0
+        new = np.maximum(total + [p, q], 0.0)
+        if new.sum() > _PHASING_MAX:
+            new *= _PHASING_MAX / new.sum()
+        if np.abs(new - total).max() < _PHASING_TOL:
+            break
+        prev = (model, total, n_confident)
+        total = new
+        logger.info(
+            f"Carryover round {i + 1}: phasing {total[0]:.4f}, "
+            f"pre-phasing {total[1]:.4f}"
+        )
+        model = fit_base_mixture(**{**args, "phasing": (total[0], total[1])})
+    model["phasing_estimate"] = dict(
+        phasing=float(total[0]), prephasing=float(total[1]), rounds=rounds
+    )
+    return model
+
+
 def _calls_to_strings(labels: NDArray, calls: NDArray) -> NDArray:
     """Join per-cycle base indices ``(read, t)`` into one string per read.
 
@@ -2282,10 +2571,7 @@ def _decode_mixture_chunk(
     min_error: float = DEFAULT_MIN_P_ERROR,
 ) -> pd.DataFrame:
     """Call one chunk of spots with a model from :func:`fit_base_mixture`."""
-    x = np.asarray(spots, dtype=float)
-    if model.get("xtalk") is not None:
-        x = x @ model["xtalk"].T
-    x = (x / model["gain"][np.newaxis]).astype(np.float32)
+    x = _em_correct(spots, model).astype(np.float32)
     post = _em_posterior(x, model, model["n_rescale"])
     calls = post.argmax(axis=-1)
     p_error = 1 - post.max(axis=-1)
@@ -2504,6 +2790,24 @@ def decode_mixture(
     off state's spread.  The second stage gives each base its own parameters, and
     the bleed becomes part of the base's signature.
 
+    **Carryover.** With ``phasing="auto"`` (a ``fit_kwargs``), signal carried
+    over from the neighboring cycles is estimated from the model's calls and
+    removed from every read before fitting and calling; ``phasing=(p, q)`` corrects
+    a known amount (see ``phasing`` in :func:`fit_base_mixture`, and
+    :func:`estimate_phasing` to measure it from a set of calls).  On the scallops
+    test data and four PERISCOPE crops, this added 1.1 and 1.2 points of
+    decoy-corrected mapping rate on 3-color and 2-color NIS-seq, where pre-phasing
+    (about 0.07) dominates, 0.7 points on one PERISCOPE crop (phasing about
+    0.09), and 0 to 0.2 points elsewhere, including Experiment C, whose large
+    phasing (about 0.15) is flat over cycles, as from dye left over from
+    incomplete cleavage rather than phasing, which accumulates.  On the PERISCOPE
+    crop whose fit reads were mostly not reads, the correction was undone.  The
+    estimates match :func:`estimate_phasing`, and estimating from the library
+    bases of whitelist-matched reads instead gave the same values; even so,
+    correcting 1.3 to 2 times the estimate mapped up to 0.5 points more on five of
+    the six usable datasets, for reasons not yet understood.  It is off by default
+    and makes fitting take about three times as long.
+
     **Whitelist mode.** With ``use_whitelist=True`` and ``barcodes``, the model is
     refit on the fit reads whose calls match the whitelist, holding those calls
     fixed (see ``whitelist`` in :func:`fit_base_mixture`).  This usually helps a
@@ -2528,10 +2832,11 @@ def decode_mixture(
 
     Useful ``fit_kwargs``: ``fit_peak_quantile``, ``n_reads`` (reads sampled to fit,
     default 500 000), ``covariance`` (``"full"`` or ``"diag"``), ``t_dof``,
-    ``read_scale``, ``xtalk_tol`` and ``seed``.  To call several datasets with one
-    model, or to inspect it, fit it once with :func:`fit_base_mixture` and pass it
-    as ``model``; ``encoding``, ``base_labels``, ``dark_bases``, ``use_whitelist``
-    and ``fit_kwargs`` are then ignored.
+    ``read_scale``, ``xtalk_tol``, ``phasing`` and ``seed``.  To call several
+    datasets with one model, or to inspect it, fit it once with
+    :func:`fit_base_mixture` and pass it as ``model``; ``encoding``,
+    ``base_labels``, ``dark_bases``, ``use_whitelist`` and ``fit_kwargs`` are then
+    ignored.
 
     :example:
 
@@ -2616,6 +2921,302 @@ def decode_mixture(
             model["fit_peak_quantile"] = fit_kwargs["fit_peak_quantile"]
             model["fit_peak_quantile_scores"] = scores
     return _decode(spots=spots, barcodes=barcodes, f=_decode_mixture_chunk, model=model)
+
+
+def estimate_phasing(
+    spots: xr.DataArray,
+    barcodes: Sequence[str] | NDArray,
+    whitelist: pd.DataFrame | Sequence[str] | NDArray | None = None,
+    n_mismatches: int = 1,
+    delta_mismatches: int = 1,
+    by_t: bool = False,
+) -> dict[str, float | int] | pd.DataFrame:
+    """Estimate phasing and pre-phasing from called barcodes and a barcode library.
+
+    Under first-order carryover, the signal of cycle ``t`` is a mix of the base at
+    ``t`` (fraction ``1 - p - q``), the base at ``t - 1`` (phasing, fraction ``p``:
+    molecules one cycle behind) and the base at ``t + 1`` (pre-phasing, fraction
+    ``q``: molecules one cycle ahead).
+
+    Each read is normalized by its background and amplitude.  The background of a
+    channel is the median over the read's cycles in which neither that cycle's base
+    nor its neighbors' bases fire the channel, and the amplitude is the median of
+    the background-subtracted signal of the channels the read's bases fire.
+    Phasing is then estimated from the normalized signal in channels fired by the
+    previous base but not by the current or next base, relative to a control of
+    channels fired by none of the three.  Pre-phasing uses channels fired by the
+    next base but not by the current or previous base.  The difference of medians
+    is taken per cycle, channel and current base, so offsets specific to a channel
+    or cycle (e.g. background that drifts over cycles) cancel, as does residual
+    crosstalk from the current base, which would otherwise bias the estimates when
+    the library's neighboring bases are correlated.  The differences are averaged
+    with weights equal to the number of values.  Because the amplitude is measured
+    on signal that has already lost ``p + q`` to carryover, the estimates are
+    rescaled to fractions of the read's total signal.
+
+    Only consecutive cycles are compared: when a cycle was not imaged (e.g. ``t``
+    of 5 then 7), the cycles on either side of the gap are not neighbors.
+
+    :func:`decode_mixture` (``phasing="auto"``, see :func:`fit_base_mixture`)
+    estimates and corrects carryover itself, from its own calls and for any
+    encoding; this function is for measuring carryover from a set of calls, e.g.
+    to compare runs or to choose a fixed ``phasing``.
+
+    The estimates measure any signal carried over from the neighboring cycles, not
+    only phasing: dye left over from incomplete cleavage also appears as phasing
+    (but not as pre-phasing).  Phasing accumulates over cycles, so phasing estimates
+    that rise with ``t`` (``by_t=True``) point to phasing rather than leftover dye.
+    The estimates assume intensities proportional to the amount of dye.  Linear
+    filters such as :func:`scallops.spots.transform_log` (a Laplacian of Gaussian)
+    keep this, but a nonlinear transform such as a logarithm would distort them.
+
+    With a `whitelist`, the reads used are those whose called barcode is within
+    `n_mismatches` of a library barcode (and at least `delta_mismatches` closer to it
+    than to the next closest, as in :func:`correct_mismatches`), and that library
+    barcode gives the read's bases.  Reads with a mismatch are worth including:
+    carryover causes miscalls, so exact matches alone are biased toward reads with
+    little carryover.  Without a `whitelist`, `barcodes` are taken as the bases of
+    every read.
+
+    With a `whitelist`, the result also counts perfect reads, whose barcode exactly
+    matches the library, before and after correcting carryover.  The correction
+    removes the estimated carryover from every read: in each channel, the cycles of
+    a read are mixed by the tridiagonal matrix :math:`M` with :math:`1 - p - q` on
+    the diagonal, :math:`p` below it and :math:`q` above it, so the spots are
+    multiplied by :math:`M^{-1}` (negative estimates are taken as 0; rows of
+    :math:`M` are normalized to sum to 1, and cycles across a gap are not mixed).  Each cycle is
+    then called as its brightest channel, as in :func:`decode_max`, so compare the
+    corrected count with ``n_perfect`` when `barcodes` come from
+    :func:`decode_max`.  A library base that is not a channel label cannot be
+    called this way, and the corrected count is then None.
+
+    Bases are the channel labels in ``spots.c``, one base per channel, as in
+    :func:`decode_max`.  A base in `barcodes` that is not a channel label fires no
+    channel (e.g. a dark G).  Correct channel crosstalk first
+    (:func:`apply_channel_crosstalk_matrix`): crosstalk from the current base into
+    a neighbor's channel would otherwise be counted as carryover.  Spots are loaded
+    into memory, so pass a sample of reads (e.g. those that exactly match the
+    library).
+
+    :param spots: Spots with dimensions (read, t, c).
+    :param barcodes: Called barcode of each read, one character per cycle, in the
+        order of `spots` (e.g. the ``barcode`` column of :func:`decode_max`).
+        Without a `whitelist`, these must be the reads' true bases.
+    :param whitelist: Barcode library, as a data frame with column ``barcode`` or a
+        sequence of barcodes.  Barcodes whose length differs from the number of
+        cycles are ignored.
+    :param n_mismatches: With a `whitelist`, use reads within this many mismatches
+        of their closest library barcode (0 for exact matches only).
+    :param delta_mismatches: With a `whitelist`, use reads whose second-closest
+        library barcode has at least this many more mismatches than the closest.
+    :param by_t: Estimate per cycle instead of pooling all cycles.  Phasing is
+        undefined (NaN) for the first cycle and pre-phasing for the last.
+    :return: With ``by_t=False``, a dict with ``phasing`` and ``prephasing``
+        (fractions of a read's signal), the number of values each was estimated from
+        (``n_phasing``, ``n_prephasing``), and the number of reads used
+        (``n_reads``: reads assigned to a library barcode, with a measurable
+        background and amplitude).  With a `whitelist`, it also has ``n_perfect``,
+        the number of reads in `spots` whose barcode is in the library, and
+        ``n_perfect_corrected``, the number after correcting carryover with the
+        pooled estimates.  With ``by_t=True``, a DataFrame indexed by ``t`` with
+        columns ``phasing``, ``prephasing``, ``n_phasing`` and ``n_prephasing``,
+        and, with a `whitelist`, the two counts in its ``attrs``.
+
+    :example:
+
+        .. code-block:: python
+
+            from scallops.reads import (
+                apply_channel_crosstalk_matrix,
+                channel_crosstalk_matrix,
+                decode_max,
+                estimate_phasing,
+            )
+
+            corrected = apply_channel_crosstalk_matrix(
+                spots, channel_crosstalk_matrix(spots)
+            )
+            reads = decode_max(corrected)
+            estimate_phasing(corrected, reads["barcode"].values, whitelist=barcodes_df)
+            # {'phasing': 0.012, 'prephasing': 0.021, ...,
+            #  'n_perfect': 8022, 'n_perfect_corrected': 8150}
+    """
+    spots = spots.transpose("read", "t", "c")
+    n, T, C = spots.shape
+    barcodes = np.asarray(barcodes, dtype=str)
+    if len(barcodes) != n:
+        raise ValueError(f"{len(barcodes)} barcodes for {n} reads")
+    if n and (np.char.str_len(barcodes) != T).any():
+        raise ValueError(f"Every barcode must have one base per cycle ({T})")
+    channels = [str(c) for c in spots.c.values]
+    if any(len(c) != 1 or not c.isascii() for c in channels):
+        raise ValueError(f"Channel labels must be single bases, got {channels}")
+    all_spots, calls, library = spots, barcodes, None
+    if whitelist is not None:
+        library = _library(whitelist, T)
+        keep, barcodes = _whitelist_bases(
+            barcodes, library, n_mismatches, delta_mismatches
+        )
+        spots = spots.isel(read=keep)
+        n = len(keep)
+
+    x = np.asarray(spots.data, dtype=float)  # loads dask-backed spots
+    chars = barcodes.astype(f"S{T}").view("S1").reshape(n, T)
+    current = np.unique(chars, return_inverse=True)[1].reshape(n, T)  # base codes
+    current = np.broadcast_to(current[..., np.newaxis], (n, T, C))
+    on = np.stack([chars == c.encode() for c in channels], axis=-1)  # (read, t, c)
+    adjacent = _adjacent_cycles(spots.t.values)[np.newaxis, :, np.newaxis]
+    on_prev = np.zeros_like(on)
+    on_prev[:, 1:] = on[:, :-1] & adjacent
+    on_next = np.zeros_like(on)
+    on_next[:, :-1] = on[:, 1:] & adjacent
+    # channel off at t and at both neighbors, which must be imaged cycles
+    has_prev = np.ones((1, T, 1), dtype=bool)
+    has_prev[:, 1:] = adjacent
+    has_next = np.ones((1, T, 1), dtype=bool)
+    has_next[:, :-1] = adjacent
+    clean = ~on & ~on_prev & ~on_next & has_prev & has_next
+
+    with warnings.catch_warnings():  # reads without clean or on cycles give NaN
+        warnings.simplefilter("ignore", RuntimeWarning)
+        background = np.nanmedian(np.where(clean, x, np.nan), axis=1)  # (read, c)
+        d = x - background[:, np.newaxis, :]
+        amplitude = np.nanmedian(np.where(on, d, np.nan).reshape(n, -1), axis=1)
+    ok = np.isfinite(amplitude) & (amplitude > 0)
+    if ok.sum() < 100:
+        logger.warning(
+            f"Estimating phasing from {int(ok.sum())} reads; estimates are unreliable "
+            "with fewer than about 100"
+        )
+    xn = d / np.where(ok, amplitude, np.nan)[:, np.newaxis, np.newaxis]
+    finite = np.isfinite(xn)
+    lag = on_prev & ~on & ~on_next & finite
+    lead = on_next & ~on & ~on_prev & finite
+    control = clean & finite
+
+    def carryover(cycles: slice) -> tuple[float, float, int, int]:
+        x_t, ctrl_t, cur_t = xn[:, cycles], control[:, cycles], current[:, cycles]
+        p, n_p = _channel_offset(x_t, lag[:, cycles], ctrl_t, cur_t)
+        q, n_q = _channel_offset(x_t, lead[:, cycles], ctrl_t, cur_t)
+        # the amplitude is measured on signal that kept 1 - p - q of the read
+        scale = 1 + np.nan_to_num(p) + np.nan_to_num(q)
+        return p / scale, q / scale, n_p, n_q
+
+    p, q, n_p, n_q = carryover(slice(None))
+    counts: dict[str, int | None] = {}
+    if library is not None:
+        counts["n_perfect"] = int(np.isin(calls, library).sum())
+        counts["n_perfect_corrected"] = _count_perfect_corrected(
+            all_spots, channels, library, p, q
+        )
+    if not by_t:
+        return dict(
+            phasing=p,
+            prephasing=q,
+            n_phasing=n_p,
+            n_prephasing=n_q,
+            n_reads=int(ok.sum()),
+            **counts,
+        )
+    rows = [carryover(slice(t, t + 1)) for t in range(T)]
+    df = pd.DataFrame(
+        rows,
+        columns=["phasing", "prephasing", "n_phasing", "n_prephasing"],
+        index=pd.Index(spots.t.values, name="t"),
+    )
+    df.attrs.update(counts)
+    return df
+
+
+def _library(whitelist: pd.DataFrame | Sequence[str] | NDArray, length: int) -> NDArray:
+    """Unique library barcodes with one base per cycle."""
+    if isinstance(whitelist, pd.DataFrame):
+        whitelist = whitelist["barcode"].values
+    library = np.unique(np.asarray(whitelist, dtype=str))
+    return library[np.char.str_len(library) == length]
+
+
+def _count_perfect_corrected(
+    spots: xr.DataArray, channels: list[str], library: NDArray, p: float, q: float
+) -> int | None:
+    """Reads whose brightest-channel calls match the library after removing carryover.
+
+    :return: The count, or None if a library base is not a channel label.
+    """
+    T = spots.sizes["t"]
+    if set("".join(library)) - set(channels):
+        logger.info(
+            "Not counting perfect reads after correction: the library has bases that "
+            "fire no channel, which brightest-channel calls cannot give"
+        )
+        return None
+    if spots.sizes["read"] == 0:
+        return 0
+    p, q = max(np.nan_to_num(p), 0.0), max(np.nan_to_num(q), 0.0)
+    unmix = _phasing_unmix(spots.t.values, p, q)
+    data = spots.data
+    if isinstance(data, da.Array):
+        idx = da.einsum("st,rtc->rsc", unmix, data).argmax(axis=2).compute()
+    else:
+        idx = np.einsum("st,rtc->rsc", unmix, np.asarray(data, dtype=float)).argmax(2)
+    codes = np.array([ord(c) for c in channels], dtype=np.uint8)
+    corrected = np.ascontiguousarray(codes[idx]).view(f"S{T}")[:, 0].astype(str)
+    return int(np.isin(corrected, library).sum())
+
+
+def _whitelist_bases(
+    barcodes: NDArray,
+    library: NDArray,
+    n_mismatches: int,
+    delta_mismatches: int,
+) -> tuple[NDArray, NDArray]:
+    """Reads assigned to a library barcode, and that barcode as each read's bases.
+
+    :param library: Library barcodes from :func:`_library`.
+    :return: Indices of the assigned reads, and their library barcodes.
+    """
+    bases = np.where(np.isin(barcodes, library), barcodes, "")
+    unmatched = np.unique(barcodes[bases == ""])
+    if n_mismatches > 0 and len(library) >= 2 and len(unmatched):
+        df = _hamming_distance(_fit_whitelist(library), unmatched)
+        ok = (df["mismatches"] <= n_mismatches) & (
+            df["mismatches2"] - df["mismatches"] >= delta_mismatches
+        )
+        closest = dict(zip(df.index[ok], df["closest_match"][ok]))
+        missing = bases == ""
+        bases[missing] = [closest.get(b, "") for b in barcodes[missing]]
+    keep = np.flatnonzero(bases != "")
+    return keep, bases[keep].astype(str)
+
+
+def _channel_offset(
+    x: NDArray, mask: NDArray, control: NDArray, strata: NDArray
+) -> tuple[float, int]:
+    """Median of ``x[mask]`` minus median of ``x[control]`` per group, averaged.
+
+    Groups are the combinations of every axis after the first (reads), e.g. each
+    (cycle, channel) pair of a ``(read, t, c)`` array, split further by the values
+    of `strata` (an integer array of the same shape, e.g. the current base).
+
+    :return: The per-group differences averaged with weights equal to the number of
+        masked values, and the total number of masked values (NaN and 0 if no group
+        has both masked and control values).
+    """
+    n = x.shape[0]
+    x, mask, control, strata = (a.reshape(n, -1) for a in (x, mask, control, strata))
+    estimates: list[float] = []
+    counts: list[int] = []
+    for g in range(x.shape[1]):
+        for s in np.unique(strata[:, g]):
+            in_s = strata[:, g] == s
+            values = x[in_s & mask[:, g], g]
+            reference = x[in_s & control[:, g], g]
+            if len(values) and len(reference):
+                estimates.append(float(np.median(values) - np.median(reference)))
+                counts.append(len(values))
+    if not counts:
+        return np.nan, 0
+    return float(np.average(estimates, weights=counts)), int(sum(counts))
 
 
 def _polar_thresholds_from_wcor(

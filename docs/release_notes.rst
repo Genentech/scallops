@@ -3,6 +3,15 @@ Release Notes
 *****************
 
 * Unreleased
+    * ``scallops.reads.decode_mixture`` and ``fit_base_mixture`` can correct carryover
+      between cycles (phasing, pre-phasing, or dye left over from incomplete cleavage):
+      ``phasing=(p, q)`` removes a known amount, and ``phasing="auto"`` estimates it
+      from the model's calls. Off by default; with ``"auto"``, fitting takes about three
+      times as long. On 3-color and 2-color NIS-seq data it adds about 1 point of
+      decoy-corrected mapping rate.
+    * ``scallops.reads.estimate_phasing`` measures phasing and pre-phasing from called
+      barcodes and a barcode library, and counts perfect reads before and after
+      correcting them.
     * ``scallops pooled-sbs reads`` has a ``--decoder`` option to choose the base caller:
       ``max`` (default, as before; ``decode_max``), ``mixture`` (``decode_mixture``),
       ``polar`` (``decode_polar``), or ``se`` (``decode_se``).

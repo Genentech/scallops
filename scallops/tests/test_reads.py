@@ -14,6 +14,7 @@ from scipy.stats import chi2
 from scallops.datasets._registry import cache_dir
 from scallops.io import read_barcodes, read_image
 from scallops.reads import (
+    _phasing_unmix,
     annotated_spots,
     apply_channel_crosstalk_matrix,
     assign_barcodes_to_labels,
@@ -23,6 +24,7 @@ from scallops.reads import (
     decode_mixture,
     decode_polar,
     decode_se,
+    estimate_phasing,
     fit_base_mixture,
     make_decoy_barcodes,
     peaks_to_bases,
@@ -1624,15 +1626,38 @@ def test_annotated(experiment_c_A1_102_cells):
         np.testing.assert_array_equal(expected, annotated)
 
 
-def _simulate_spots(E, labels, n=1500, T=12, gains=None, noise=0.05, seed=0):
-    """Simulated spots with known calls: per-read amplitude, background, decay."""
+def _simulate_spots(
+    E,
+    labels,
+    n=1500,
+    T=12,
+    gains=None,
+    noise=0.05,
+    seed=0,
+    phasing=None,
+    cycles=None,
+):
+    """Simulated spots with known calls: per-read amplitude, background, decay.
+
+    With ``phasing=(p, q)``, cycle ``t`` keeps ``1 - p - q`` of its base's signal
+    and receives ``p`` of the previous cycle's and ``q`` of the next cycle's, between
+    consecutive ``cycles`` (the ``t`` coordinate, default 1 to ``T``).
+    """
     rng = np.random.default_rng(seed)
     E = np.asarray(E, dtype=float)
     B, C = E.shape
     gains = np.ones(C) if gains is None else np.asarray(gains, dtype=float)
+    cycles = np.arange(1, T + 1) if cycles is None else np.asarray(cycles)
     truth = rng.integers(0, B, (n, T))
     amp = rng.lognormal(0, 0.4, (n, 1, 1))
     signal = E[truth] * gains * amp * 0.97 ** np.arange(T)[np.newaxis, :, np.newaxis]
+    if phasing is not None:
+        p, q = phasing
+        adjacent = np.diff(cycles) == 1
+        M = (1 - p - q) * np.eye(T)
+        M += np.diag(np.where(adjacent, p, 0.0), k=-1)
+        M += np.diag(np.where(adjacent, q, 0.0), k=1)
+        signal = np.einsum("st,rtc->rsc", M, signal)
     x = (
         0.2 * rng.uniform(0.5, 1.5, (n, 1, C))
         + signal
@@ -1641,7 +1666,7 @@ def _simulate_spots(E, labels, n=1500, T=12, gains=None, noise=0.05, seed=0):
     spots = xr.DataArray(
         x,
         dims=("read", "t", "c"),
-        coords={"read": np.arange(n), "peak": ("read", amp.ravel())},
+        coords={"read": np.arange(n), "t": cycles, "peak": ("read", amp.ravel())},
     )
     return spots, np.asarray(labels)[truth]
 
@@ -1871,6 +1896,135 @@ def test_fit_base_mixture_duplicate_rows():
         fit_base_mixture(
             spots, encoding=[[1, 0], [0, 0], [0, 0]], base_labels=list("ACG")
         )
+
+
+def test_phasing_unmix():
+    """Inverse of the row-normalized carryover matrix; no mixing across a gap."""
+    unmix = _phasing_unmix([1, 2, 3, 5, 6], 0.1, 0.05)
+    M = np.linalg.inv(unmix)
+    np.testing.assert_allclose(M.sum(axis=1), 1)  # constant background kept
+    np.testing.assert_allclose(unmix @ np.ones(5), 1)
+    assert M[3, 2] == 0 and M[2, 3] == 0  # cycles 3 and 5 are not consecutive
+    np.testing.assert_allclose(M[1], [0.1, 0.85, 0.05, 0, 0])
+    np.testing.assert_allclose(_phasing_unmix(np.arange(4), 0, 0), np.eye(4))
+
+
+_PHASING_ENCODINGS = {
+    "4-color": (np.eye(4, dtype=int), list("GTAC")),
+    "3-color, dark G": (
+        np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]]),
+        list("ATCG"),
+    ),
+    "2-color": (np.array([[0, 0], [0, 1], [1, 1], [1, 0]]), list("GTAC")),
+}
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("name", list(_PHASING_ENCODINGS))
+def test_fit_base_mixture_phasing_auto(name):
+    """``phasing="auto"`` recovers known carryover and calls more bases correctly.
+
+    The noise is low enough that carryover, not noise, causes most miscalls: with
+    more noise the estimates stay accurate, but correcting changes accuracy little,
+    since the noise of a bright neighbor is subtracted along with its carryover.
+    """
+    E, labels = _PHASING_ENCODINGS[name]
+    p, q = 0.15, 0.08
+    spots, truth = _simulate_spots(E, labels, phasing=(p, q), noise=0.08, seed=2)
+    kw = dict(encoding=E, base_labels=labels, n_restarts=2)
+    model = fit_base_mixture(spots, phasing="auto", **kw)
+    est = model["phasing_estimate"]
+    assert est["phasing"] == pytest.approx(p, abs=0.02)
+    assert est["prephasing"] == pytest.approx(q, abs=0.02)
+    assert model["phasing"] == pytest.approx((est["phasing"], est["prephasing"]))
+    acc = np.mean(_calls(decode_mixture(spots, model=model)) == truth)
+    acc_none = np.mean(_calls(decode_mixture(spots, **kw)) == truth)
+    # 4-color 0.9940 vs 0.9933, 3-color 0.975 vs 0.969, 2-color 0.969 vs 0.956
+    assert acc > acc_none
+
+
+@pytest.mark.basecalls
+def test_fit_base_mixture_phasing_gap():
+    """Carryover is estimated and corrected only between consecutive cycles."""
+    E, labels = _PHASING_ENCODINGS["4-color"]
+    cycles = [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13]
+    spots, _ = _simulate_spots(
+        E, labels, phasing=(0.12, 0.0), cycles=cycles, noise=0.1, seed=3
+    )
+    model = fit_base_mixture(
+        spots, encoding=E, base_labels=labels, n_restarts=2, phasing="auto"
+    )
+    assert model["phasing_estimate"]["phasing"] == pytest.approx(0.12, abs=0.02)
+    M = np.linalg.inv(model["unmix"])
+    assert M[6, 5] == 0 and M[5, 6] == 0
+
+
+@pytest.mark.basecalls
+def test_fit_base_mixture_phasing_fixed():
+    """A fixed correction is applied alike to every chunk; zero is no correction."""
+    E, labels = _PHASING_ENCODINGS["3-color, dark G"]
+    spots, _ = _simulate_spots(E, labels, n=600, phasing=(0.05, 0.05))
+    kw = dict(encoding=E, base_labels=labels, n_restarts=2)
+    model = fit_base_mixture(spots, phasing=(0.05, 0.05), **kw)
+    df = decode_mixture(spots, model=model)
+    chunked = spots.copy(data=da.from_array(spots.data, chunks=(100, -1, -1)))
+    df_dask = decode_mixture(chunked, model=model).compute()
+    assert (df["barcode"].values == df_dask["barcode"].values).all()
+
+    none = fit_base_mixture(spots, **kw)
+    assert none["phasing"] is None and none["unmix"] is None
+    zero = fit_base_mixture(spots, phasing=(0, 0), **kw)
+    df_none = decode_mixture(spots, model=none)
+    df_zero = decode_mixture(spots, model=zero)
+    assert (df_none["barcode"].values == df_zero["barcode"].values).all()
+    np.testing.assert_array_equal(
+        np.stack(df_none["Q"].values), np.stack(df_zero["Q"].values)
+    )
+
+
+@pytest.mark.basecalls
+def test_decode_mixture_phasing_none_untouched(monkeypatch):
+    """Without ``phasing``, no carryover code runs, so calls are as before it."""
+    import scallops.reads as reads
+
+    def fail(*args, **kwargs):
+        raise AssertionError("carryover code ran with phasing=None")
+
+    for name in ("_apply_unmix", "_phasing_unmix", "_fit_base_mixture_phasing"):
+        monkeypatch.setattr(reads, name, fail)
+    E, labels = _PHASING_ENCODINGS["3-color, dark G"]
+    spots, _ = _simulate_spots(E, labels, n=400)
+    model = fit_base_mixture(spots, encoding=E, base_labels=labels, n_restarts=2)
+    assert model["phasing"] is None and model["unmix"] is None
+    decode_mixture(spots, model=model)
+    chunked = spots.copy(data=da.from_array(spots.data, chunks=(100, -1, -1)))
+    decode_mixture(chunked, model=model).compute()
+
+
+@pytest.mark.basecalls
+def test_fit_base_mixture_phasing_rejected(monkeypatch, caplog):
+    """A correction that loses many confident reads is undone."""
+    import scallops.reads as reads
+
+    E, labels = _PHASING_ENCODINGS["4-color"]
+    spots, _ = _simulate_spots(E, labels, n=800, noise=0.1)
+    # a wildly wrong estimate, as from fit reads that are mostly not reads
+    monkeypatch.setattr(reads, "_em_carryover", lambda *a: (0.0, 0.45, 1, 1))
+    monkeypatch.setattr(reads, "_PHASING_MAX", 0.45)
+    with caplog.at_level("WARNING"):
+        model = fit_base_mixture(
+            spots, encoding=E, base_labels=labels, n_restarts=2, phasing="auto"
+        )
+    assert "confident fit reads" in caplog.text
+    assert model["phasing"] is None
+    assert model["phasing_estimate"]["prephasing"] == 0
+    assert model["phasing_estimate"]["rounds"][-1]["rejected"]
+
+
+def test_fit_base_mixture_phasing_invalid():
+    spots, _ = _simulate_spots(np.eye(2), ["A", "C"], n=50)
+    with pytest.raises(ValueError, match="phasing must be"):
+        fit_base_mixture(spots, phasing="yes")
 
 
 def _assign_barcodes_to_labels_reference(
@@ -2760,3 +2914,132 @@ def test_calls_to_strings():
     for labels in (list("ACGT"), ["A", "CC", "G", "T"]):
         expected = ["".join(np.asarray(labels)[r]) for r in idx]
         assert list(_calls_to_strings(labels, idx)) == expected
+
+
+def _simulate_carryover(p, q, barcodes, channels, noise=0.05, seed=0, cycles=None):
+    """Spots for known barcodes with phasing p and pre-phasing q, between
+    consecutive ``cycles`` (default 1 to the barcode length)."""
+    rng = np.random.default_rng(seed)
+    chars = np.array([list(b) for b in barcodes])
+    on = np.stack([chars == c for c in channels], axis=-1).astype(float)
+    n, T, C = on.shape
+    cycles = np.arange(1, T + 1) if cycles is None else np.asarray(cycles)
+    adjacent = (np.diff(cycles) == 1)[np.newaxis, :, np.newaxis]
+    prev = np.zeros_like(on)
+    prev[:, 1:] = on[:, :-1] * adjacent
+    nxt = np.zeros_like(on)
+    nxt[:, :-1] = on[:, 1:] * adjacent
+    signal = (1 - p - q) * on + p * prev + q * nxt
+    amplitude = rng.lognormal(0, 0.4, (n, 1, 1))
+    background = rng.uniform(0.1, 0.3, (n, 1, C))
+    x = background + amplitude * signal + rng.normal(0, noise, (n, T, C))
+    return xr.DataArray(
+        x,
+        dims=["read", "t", "c"],
+        coords={"t": cycles, "c": list(channels)},
+    )
+
+
+def _carryover_barcodes(n, T, alphabet, seed=0):
+    rng = np.random.default_rng(seed)
+    return ["".join(r) for r in rng.choice(list(alphabet), (n, T))]
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize(
+    "p, q, channels, alphabet",
+    [
+        (0.0, 0.0, "GTAC", "GTAC"),
+        (0.02, 0.01, "GTAC", "GTAC"),
+        (0.01, 0.04, "GTAC", "GTAC"),
+        (0.02, 0.03, "ATC", "ATCG"),  # G fires no channel
+    ],
+)
+def test_estimate_phasing(p, q, channels, alphabet):
+    barcodes = _carryover_barcodes(3000, 12, alphabet)
+    spots = _simulate_carryover(p, q, barcodes, channels)
+    est = estimate_phasing(spots, barcodes)
+    assert est["n_reads"] > 2950  # a few reads may lack a clean or on cycle
+    assert est["phasing"] == pytest.approx(p, abs=0.003)
+    assert est["prephasing"] == pytest.approx(q, abs=0.003)
+
+    by_t = estimate_phasing(spots, barcodes, by_t=True)
+    assert list(by_t.index) == list(range(1, 13))
+    assert np.isnan(by_t["phasing"].iloc[0]) and np.isnan(by_t["prephasing"].iloc[-1])
+    assert by_t["phasing"].iloc[1:].mean() == pytest.approx(p, abs=0.005)
+
+
+@pytest.mark.basecalls
+def test_estimate_phasing_whitelist():
+    """Calls are matched to the library, and reads with a mismatch use its bases."""
+    rng = np.random.default_rng(1)
+    library = np.array(_carryover_barcodes(500, 12, "GTAC", seed=1))
+    truth = library[rng.integers(0, len(library), 3000)]
+    spots = _simulate_carryover(0.03, 0.01, truth, "GTAC")
+    calls = truth.copy()
+    # one miscalled cycle in a fifth of the reads, and unrelated calls in a tenth
+    for i in np.flatnonzero(rng.random(len(calls)) < 0.2):
+        t = rng.integers(12)
+        calls[i] = (
+            calls[i][:t] + ("A" if calls[i][t] != "A" else "C") + calls[i][t + 1 :]
+        )
+    junk = rng.random(len(calls)) < 0.1
+    calls[junk] = _carryover_barcodes(int(junk.sum()), 12, "GTAC", seed=2)
+
+    exact = estimate_phasing(spots, calls, whitelist=library, n_mismatches=0)
+    est = estimate_phasing(spots, calls, whitelist=pd.DataFrame({"barcode": library}))
+    assert exact["n_reads"] < est["n_reads"] < len(calls)
+    assert est["phasing"] == pytest.approx(0.03, abs=0.003)
+    assert est["prephasing"] == pytest.approx(0.01, abs=0.003)
+
+
+@pytest.mark.basecalls
+def test_estimate_phasing_invalid():
+    barcodes = _carryover_barcodes(10, 6, "GTAC")
+    spots = _simulate_carryover(0.0, 0.0, barcodes, "GTAC")
+    with pytest.raises(ValueError, match="barcodes for"):
+        estimate_phasing(spots, barcodes[:5])
+    with pytest.raises(ValueError, match="one base per cycle"):
+        estimate_phasing(spots, [b[:5] for b in barcodes])
+    with pytest.raises(ValueError, match="single bases"):
+        estimate_phasing(spots.assign_coords(c=["G1", "T", "A", "C"]), barcodes)
+
+
+@pytest.mark.basecalls
+def test_estimate_phasing_perfect_counts():
+    """Correcting heavy carryover recovers reads that brightest-channel calls miss."""
+    rng = np.random.default_rng(3)
+    library = np.array(_carryover_barcodes(300, 12, "GTAC", seed=3))
+    truth = library[rng.integers(0, len(library), 3000)]
+    spots = _simulate_carryover(0.25, 0.15, truth, "GTAC", noise=0.15)
+    calls = decode_max(spots)["barcode"].values
+    est = estimate_phasing(spots, calls, whitelist=library)
+    assert est["n_perfect"] == np.isin(calls, library).sum()
+    assert est["n_perfect_corrected"] > est["n_perfect"] + 100
+    by_t = estimate_phasing(spots, calls, whitelist=library, by_t=True)
+    assert by_t.attrs["n_perfect"] == est["n_perfect"]
+    assert by_t.attrs["n_perfect_corrected"] == est["n_perfect_corrected"]
+    chunked = spots.copy(data=da.from_array(spots.data, chunks=(500, -1, -1)))
+    est_dask = estimate_phasing(chunked, calls, whitelist=library)
+    assert est_dask["n_perfect_corrected"] == est["n_perfect_corrected"]
+
+    # brightest-channel calls cannot give a base that fires no channel
+    library3 = np.array(_carryover_barcodes(300, 12, "ATCG", seed=4))
+    truth3 = library3[rng.integers(0, len(library3), 1000)]
+    spots3 = _simulate_carryover(0.02, 0.01, truth3, "ATC")
+    est3 = estimate_phasing(spots3, truth3, whitelist=library3)
+    assert est3["n_perfect"] == 1000 and est3["n_perfect_corrected"] is None
+    assert "n_perfect" not in estimate_phasing(spots3, truth3)
+
+
+@pytest.mark.basecalls
+def test_estimate_phasing_gap():
+    """Cycles on either side of a cycle that was not imaged are not neighbors."""
+    cycles = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
+    barcodes = _carryover_barcodes(3000, 12, "GTAC")
+    spots = _simulate_carryover(0.05, 0.02, barcodes, "GTAC", cycles=cycles)
+    est = estimate_phasing(spots, barcodes)
+    assert est["phasing"] == pytest.approx(0.05, abs=0.003)
+    assert est["prephasing"] == pytest.approx(0.02, abs=0.003)
+    by_t = estimate_phasing(spots, barcodes, by_t=True)
+    assert np.isnan(by_t.loc[7, "phasing"]) and np.isnan(by_t.loc[5, "prephasing"])
