@@ -162,6 +162,7 @@ Correct channel crosstalk, call bases from spot intensities, and score their qua
     scallops.reads.apply_channel_crosstalk_matrix
     scallops.reads.channel_crosstalk_matrix
     scallops.reads.decode_max
+    scallops.reads.estimate_phasing
     scallops.reads.peaks_to_bases
     scallops.reads.quality_softmax
 
