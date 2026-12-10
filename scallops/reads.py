@@ -1797,6 +1797,33 @@ def _adjacent_cycles(cycles: Sequence[int] | NDArray) -> NDArray:
         return np.ones(max(len(cycles) - 1, 0), dtype=bool)
 
 
+def _check_phasing(phasing: Sequence[float]) -> tuple[float, float]:
+    """A fixed ``phasing=(p, q)``, with negative values taken as 0.
+
+    Negative values are noise in an estimate (e.g. from :func:`estimate_phasing`).
+    ``p + q`` must be below 0.5, so that the carryover matrix keeps more of each
+    cycle than it mixes in and is always invertible.
+
+    :raises ValueError: If ``phasing`` is not two finite numbers with
+        ``p + q < 0.5``.
+    """
+    try:
+        p, q = (float(v) for v in phasing)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"phasing must be a pair of numbers, None or 'auto', got {phasing!r}"
+        ) from None
+    if not (np.isfinite(p) and np.isfinite(q)):
+        raise ValueError(f"phasing must be finite, got {phasing!r}")
+    p, q = max(p, 0.0), max(q, 0.0)
+    if p + q >= 0.5:
+        raise ValueError(
+            f"phasing p + q must be below 0.5 for the correction to be well defined, "
+            f"got {p + q:.3g}"
+        )
+    return p, q
+
+
 def _phasing_unmix(cycles: Sequence[int] | NDArray, p: float, q: float) -> NDArray:
     """``(t, t)`` matrix that removes first-order carryover between cycles.
 
@@ -2170,7 +2197,9 @@ def fit_base_mixture(
     :param phasing: Carryover to correct (see **Carryover**): ``(p, q)``, the
         fractions of a read's signal carried over from the previous cycle
         (phasing) and the next cycle (pre-phasing), ``"auto"`` to estimate them,
-        or ``None`` (default) for no correction.  Fitting with ``"auto"`` takes
+        or ``None`` (default) for no correction.  Negative values are taken as 0,
+        and ``p + q`` must be below 0.5.  A model that corrects carryover can only
+        call spots with the cycles it was fit on.  Fitting with ``"auto"`` takes
         about three times as long.
     :param seed: Random seed for read sampling and jitter.
     :return: Model dict with per-base, per-channel ``mu`` and ``sd`` (log space for
@@ -2178,7 +2207,7 @@ def fit_base_mixture(
         per-cycle base frequencies ``pi`` ``(t, base)``, the crosstalk matrix
         ``xtalk`` applied to the spots (``None`` if not corrected), the corrected
         carryover ``phasing`` (``(p, q)`` or ``None``) and its matrix ``unmix``
-        (:math:`M^{-1}`), with ``phasing="auto"`` the estimates of every round in
+        (:math:`M^{-1}`), the ``cycles`` it was fit on (``spots.t``), with ``phasing="auto"`` the estimates of every round in
         ``phasing_estimate``, the per-cycle ``gain``, level parameters ``S``, ``k_low``, ``min_snr``, ``min_gap``, ``n0``,
         ``n_rescale``, ``read_scale``, ``outlier``, the ``encoding`` and
         ``base_labels``, the mean log-likelihood ``loglik``, and the number of
@@ -2186,11 +2215,18 @@ def fit_base_mixture(
     """
     from sklearn.mixture import GaussianMixture
 
+    if isinstance(fit_peak_quantile, str):
+        raise ValueError(
+            f"fit_peak_quantile={fit_peak_quantile!r} is only supported by "
+            "decode_mixture, which has the barcodes to choose it with"
+        )
     if isinstance(phasing, str):
         if phasing != "auto":
             raise ValueError(f"phasing must be a pair, None or 'auto', got {phasing!r}")
         args = {k: v for k, v in locals().items() if k != "GaussianMixture"}
         return _fit_base_mixture_phasing(args)
+    if phasing is not None:
+        phasing = _check_phasing(phasing)
     E, labels = _resolve_encoding(spots, encoding, base_labels, dark_bases)
     if len(np.unique(E, axis=0)) != len(E):
         raise ValueError(
@@ -2200,11 +2236,6 @@ def fit_base_mixture(
     B, n_c = E.shape
     phi = E.sum(axis=0) / B
 
-    if isinstance(fit_peak_quantile, str):
-        raise ValueError(
-            f"fit_peak_quantile={fit_peak_quantile!r} is only supported by "
-            "decode_mixture, which has the barcodes to choose it with"
-        )
     sp = _em_fit_sample(spots, fit_peak_quantile, n_reads, seed)
     # not clipped at 0: values pushed negative by xtalk correction are off-state
     # noise, and clipping them would pile them into a spike the off state collapses on
@@ -2212,7 +2243,6 @@ def fit_base_mixture(
     T = x.shape[1]
     unmix = None
     if phasing is not None:
-        phasing = (max(float(phasing[0]), 0.0), max(float(phasing[1]), 0.0))
         unmix = _phasing_unmix(spots.t.values, *phasing)
     x, xtalk, gain, S, k_low, b0, s0 = _em_prepare(
         x, E, phi, xtalk_tol, min_snr, min_gap, unmix
@@ -2338,6 +2368,7 @@ def fit_base_mixture(
         xtalk=xtalk,
         phasing=phasing,
         unmix=unmix,
+        cycles=np.asarray(spots.t.values),
         min_snr=min_snr,
         min_gap=min_gap,
         n0=n0,
@@ -2657,10 +2688,12 @@ def _select_fit_peak_quantile(
     tset, dset = set(targets), set(decoys)
     ratio = len(targets) / max(len(decoys), 1)
 
+    # carryover is left uncorrected in the candidate fits: only the final fit
+    # needs it, and estimating it would make each candidate about 3 times slower
     quick = {
         k: v
         for k, v in fit_kwargs.items()
-        if k not in ("fit_peak_quantile", "whitelist")
+        if k not in ("fit_peak_quantile", "whitelist", "phasing")
     }
     n_fit = min(quick.get("n_reads", 500_000), _AUTO_FIT_READS)
     quick["n_reads"] = n_fit
@@ -2920,6 +2953,13 @@ def decode_mixture(
         if scores is not None:
             model["fit_peak_quantile"] = fit_kwargs["fit_peak_quantile"]
             model["fit_peak_quantile_scores"] = scores
+    if model.get("unmix") is not None:
+        fit_cycles = np.asarray(model.get("cycles", []))
+        if not np.array_equal(fit_cycles, np.asarray(spots.t.values)):
+            raise ValueError(
+                "The model corrects carryover between the cycles it was fit on "
+                f"({list(fit_cycles)}), but spots has cycles {list(spots.t.values)}"
+            )
     return _decode(spots=spots, barcodes=barcodes, f=_decode_mixture_chunk, model=model)
 
 
@@ -3081,7 +3121,7 @@ def estimate_phasing(
         warnings.simplefilter("ignore", RuntimeWarning)
         background = np.nanmedian(np.where(clean, x, np.nan), axis=1)  # (read, c)
         d = x - background[:, np.newaxis, :]
-        amplitude = np.nanmedian(np.where(on, d, np.nan).reshape(n, -1), axis=1)
+        amplitude = np.nanmedian(np.where(on, d, np.nan).reshape(n, T * C), axis=1)
     ok = np.isfinite(amplitude) & (amplitude > 0)
     if ok.sum() < 100:
         logger.warning(
@@ -3177,7 +3217,7 @@ def _whitelist_bases(
     """
     bases = np.where(np.isin(barcodes, library), barcodes, "")
     unmatched = np.unique(barcodes[bases == ""])
-    if n_mismatches > 0 and len(library) >= 2 and len(unmatched):
+    if n_mismatches > 0 and len(library) and len(unmatched):
         df = _hamming_distance(_fit_whitelist(library), unmatched)
         ok = (df["mismatches"] <= n_mismatches) & (
             df["mismatches2"] - df["mismatches"] >= delta_mismatches
@@ -3202,8 +3242,8 @@ def _channel_offset(
         masked values, and the total number of masked values (NaN and 0 if no group
         has both masked and control values).
     """
-    n = x.shape[0]
-    x, mask, control, strata = (a.reshape(n, -1) for a in (x, mask, control, strata))
+    n, size = x.shape[0], int(np.prod(x.shape[1:]))
+    x, mask, control, strata = (a.reshape(n, size) for a in (x, mask, control, strata))
     estimates: list[float] = []
     counts: list[int] = []
     for g in range(x.shape[1]):
