@@ -120,6 +120,17 @@ def _read_chunk_size(value: str) -> int | str:
         ) from None
 
 
+def _encoding_entry(value: str) -> tuple[str, tuple[int, ...]]:
+    """Parse one ``--encoding`` entry, ``BASE=bits`` (e.g. ``A=11``)."""
+    base, sep, bits = value.partition("=")
+    if sep == "" or len(base) != 1 or bits == "" or set(bits) - {"0", "1"}:
+        raise argparse.ArgumentTypeError(
+            "must be BASE=bits with a single-character base and one 0 or 1 per "
+            f"channel (e.g. A=11), got {value!r}"
+        )
+    return base, tuple(int(b) for b in bits)
+
+
 def _create_reads_parser(subparsers, default_help):
     """Creates the parser for the reads command.
 
@@ -151,6 +162,34 @@ def _create_reads_parser(subparsers, default_help):
     barcodes_arg(required)
     output_dir_arg(required)
 
+    parser.add_argument(
+        "--decoder",
+        default="max",
+        choices=["max", "mixture", "polar", "se"],
+        help="Base calling method: `max` assigns the brightest channel, `mixture` "
+        "fits a mixture model, `polar` uses polar-coordinate classification, and `se` uses "
+        "the signed-encoding decoder.",
+    )
+    parser.add_argument(
+        "--encoding",
+        nargs="+",
+        type=_encoding_entry,
+        help="Channels each base fires, as one `BASE=bits` entry per base with one bit "
+        "per channel in channel order. For example `A=11 C=10 T=01 G=00` for 2-color "
+        "chemistry or `A=100 T=010 C=001 G=000` for 3-color NIS-seq. At most one base "
+        "may fire no channel. `--bases` then only labels the channels. Without "
+        "`--encoding`, each channel is the base given in `--bases`. Bases that fire "
+        "several channels need `--decoder mixture`, `se`, or `polar` (2 channels "
+        "only), and turn off crosstalk correction.",
+    )
+    parser.add_argument(
+        "--dark-base-threshold",
+        type=float,
+        default=0.2,
+        help="For `--decoder max` only: call the base that fires no channel in a cycle "
+        "when every channel is below this fraction of the spot's maximum intensity "
+        "across all cycles.",
+    )
     parser.add_argument(
         "--read-quality-filter",
         type=float,
@@ -189,6 +228,35 @@ def _create_reads_parser(subparsers, default_help):
         " determine threshold.",
     )
 
+    parser.add_argument(
+        "--threshold-peaks-method",
+        default=None,
+        choices=["quality", "decoy"],
+        help="How `--threshold-peaks auto` chooses the threshold. `quality` maximizes "
+        "F1 against reads with high quality scores (Q_mean >= 60), which depends on "
+        "the decoder and image intensity range. `decoy` chooses it from the estimated "
+        "rate of chance matches to the barcode library, measured with decoy barcodes "
+        "(see `--false-match-rate-criterion`). Default: `quality` for `--decoder max`, "
+        "`decoy` for the other decoders, whose quality scores are capped at Q60.",
+    )
+    parser.add_argument(
+        "--false-match-rate-criterion",
+        default=None,
+        choices=["local", "overall"],
+        help="For `--threshold-peaks-method decoy`: `local` takes the lowest threshold "
+        "where the reads just above it have an estimated false match rate of at most "
+        "`--max-false-match-rate`, so a pile of low-peak spots with mostly false "
+        "matches is cut. `overall` takes the lowest threshold where all kept matches "
+        "together reach it. Default: `local`.",
+    )
+    parser.add_argument(
+        "--max-false-match-rate",
+        type=float,
+        default=None,
+        help="For `--threshold-peaks-method decoy`: largest acceptable estimated share "
+        "of barcode matches that are false, at the threshold for the `local` criterion "
+        "(default 0.05) or of all kept matches for `overall` (default 0.01).",
+    )
     parser.add_argument(
         "--threshold-peaks-crosstalk",
         type=str,

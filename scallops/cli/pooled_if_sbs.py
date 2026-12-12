@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal, cast
 
 import anndata
@@ -61,6 +61,9 @@ from scallops.reads import (
     channel_crosstalk_matrix,
     correct_mismatches,
     decode_max,
+    decode_mixture,
+    decode_polar,
+    decode_se,
     filter_low_complexity_reads,
     merge_sbs_phenotype,
     peaks_to_bases,
@@ -72,7 +75,9 @@ from scallops.spots import (
     normalize_base_intensities,
     peak_thresholds_from_bases,
     peak_thresholds_from_reads,
+    select_threshold_from_decoys,
     std,
+    thresholds_from_decoys,
     transform_log,
 )
 from scallops.utils import _fix_json
@@ -834,6 +839,103 @@ def spot_detect_main(arguments: argparse.Namespace):
             dask.compute(*delayed_results)
 
 
+def _validate_encoding(
+    encoding: list[tuple[str, tuple[int, ...]]], n_channels: int, decoder: str
+) -> None:
+    """Check an encoding from ``--encoding`` before processing any image.
+
+    :param encoding: ``(base, bits)`` pairs, one bit per channel.
+    :param n_channels: Number of channels (length of ``--bases``).
+    :param decoder: Decoder name; "max" needs every base to fire at most one channel,
+        and "polar" does too unless there are 2 channels.
+    """
+    base_labels = [base for base, _ in encoding]
+    if any(len(base) != 1 for base in base_labels):
+        raise ValueError(f"Bases must be single characters, got {base_labels}")
+    if len(set(base_labels)) != len(base_labels):
+        raise ValueError(f"Duplicate bases in encoding: {base_labels}")
+    for base, bits in encoding:
+        if len(bits) != n_channels:
+            raise ValueError(
+                f"Encoding for {base} has {len(bits)} bits, but there are "
+                f"{n_channels} channels in --bases"
+            )
+    if sum(sum(bits) == 0 for _, bits in encoding) > 1:
+        raise ValueError(
+            "At most one base may fire no channel: bases with no signal cannot be told "
+            "apart"
+        )
+    if len(set(bits for _, bits in encoding)) != len(encoding):
+        raise ValueError("Bases in the encoding must fire different channels")
+    if decoder == "max":
+        if any(sum(bits) > 1 for _, bits in encoding):
+            raise ValueError(
+                "The max decoder needs every base to fire at most one channel; use "
+                "--decoder mixture, se, or polar"
+            )
+        if any(sum(column) == 0 for column in zip(*(bits for _, bits in encoding))):
+            raise ValueError("The max decoder needs a base for every channel")
+    if decoder == "polar" and n_channels != 2:
+        if any(sum(bits) > 1 for _, bits in encoding):
+            raise ValueError(
+                "The polar decoder supports bases that fire several channels only with "
+                "2 channels; use --decoder mixture or se"
+            )
+
+
+def _decode_reads(
+    spots: xr.DataArray,
+    barcodes: pd.DataFrame,
+    decoder: Literal["max", "mixture", "polar", "se"],
+    encoding: list[tuple[str, tuple[int, ...]]] | None = None,
+    dark_base_threshold: float = 0.2,
+) -> pd.DataFrame | dd.DataFrame:
+    """Call reads with the given decoder.
+
+    :param spots: Intensities (read, t, c).
+    :param barcodes: Barcodes with column ``barcode``.
+    :param decoder: "max", "mixture", "polar", or "se".
+    :param encoding: ``(base, bits)`` pairs giving the channels each base fires.
+        None means each channel is the base named by ``spots.c``.
+    :param dark_base_threshold: For "max", call the base that fires no channel when
+        every channel is below this fraction of the spot's maximum intensity.
+    :return: The reads data frame.
+    """
+    if decoder == "max":
+        thresholded_bases = None
+        if encoding is not None:
+            _validate_encoding(encoding, n_channels=spots.sizes["c"], decoder=decoder)
+            # name each channel after the base that fires it
+            channel_bases = [""] * spots.sizes["c"]
+            for base, bits in encoding:
+                if sum(bits) == 1:
+                    channel_bases[bits.index(1)] = base
+                else:
+                    thresholded_bases = [
+                        dict(
+                            base=base,
+                            channels=list(range(spots.sizes["c"])),
+                            direction="<",
+                            threshold=dark_base_threshold,
+                        )
+                    ]
+            spots = spots.assign_coords(c=channel_bases)
+        return decode_max(spots, barcodes=barcodes, thresholded_bases=thresholded_bases)
+    decode_funcs: dict[str, Callable[..., pd.DataFrame | dd.DataFrame]] = dict(
+        mixture=decode_mixture, polar=decode_polar, se=decode_se
+    )
+    if decoder not in decode_funcs:
+        raise ValueError(f"Unknown decoder: {decoder}")
+    if encoding is None:
+        return decode_funcs[decoder](spots, barcodes=barcodes)
+    return decode_funcs[decoder](
+        spots,
+        barcodes=barcodes,
+        encoding=np.array([bits for _, bits in encoding], dtype=float),
+        base_labels=[base for base, _ in encoding],
+    )
+
+
 def reads_pipeline(
     image_key: str,
     spots_root: zarr.Group,
@@ -859,6 +961,12 @@ def reads_pipeline(
     crosstalk_n_reads: int = 500000,
     read_chunk_size: int | Literal["auto"] | None = "auto",
     crosstalk_min_unique_bases: int = 1,
+    decoder: Literal["max", "mixture", "polar", "se"] = "max",
+    encoding: list[tuple[str, tuple[int, ...]]] | None = None,
+    dark_base_threshold: float = 0.2,
+    threshold_peaks_method: Literal["quality", "decoy"] | None = None,
+    max_false_match_rate: float | None = None,
+    false_match_rate_criterion: Literal["local", "overall"] = "local",
 ):
     """Run the reads pipeline.
 
@@ -895,6 +1003,27 @@ def reads_pipeline(
         <= 0 for a single chunk.
     :param crosstalk_min_unique_bases: Exclude reads from crosstalk estimation whose
         called bases take fewer than this many distinct values across cycles.
+    :param decoder: Base calling method: "max" (:func:`~scallops.reads.decode_max`),
+        "mixture" (:func:`~scallops.reads.decode_mixture`), "polar"
+        (:func:`~scallops.reads.decode_polar`), or "se"
+        (:func:`~scallops.reads.decode_se`).
+    :param encoding: ``(base, bits)`` pairs giving the channels each base fires, one
+        bit per channel (e.g. ``[("A", (1, 1)), ("G", (0, 0)), ...]``). None means each
+        channel is its base in `bases`.
+    :param dark_base_threshold: For the "max" decoder, call the base that fires no
+        channel in a cycle when every channel is below this fraction of the spot's
+        maximum intensity across all cycles.
+    :param threshold_peaks_method: How `threshold_peaks="auto"` is chosen: "quality"
+        (:func:`~scallops.spots.peak_thresholds_from_reads`, from quality scores) or
+        "decoy" (:func:`~scallops.spots.thresholds_from_decoys`, from the
+        estimated rate of chance matches to the barcode library). Default: "quality"
+        for the "max" decoder, "decoy" for the others, whose quality scores are capped
+        at the Q cutoff the "quality" method uses.
+    :param max_false_match_rate: For the "decoy" method, the largest acceptable
+        estimated share of barcode matches that are false (see
+        :func:`~scallops.spots.select_threshold_from_decoys`).
+    :param false_match_rate_criterion: For the "decoy" method, "local" or "overall"
+        (see :func:`~scallops.spots.select_threshold_from_decoys`).
     """
 
     if not force:
@@ -942,6 +1071,17 @@ def reads_pipeline(
     crosstalk_method = cast(
         Literal["median", "li_and_speed", "none"], crosstalk_correction_method.lower()
     )
+    if encoding is not None:
+        if any(len(bits) != maxed.sizes["c"] for _, bits in encoding):
+            raise ValueError(
+                f"Each encoding entry needs one bit per channel ({maxed.sizes['c']})"
+            )
+        if crosstalk_method != "none" and any(sum(bits) > 1 for _, bits in encoding):
+            logger.warning(
+                "Crosstalk correction is not supported for encodings with bases that "
+                "fire several channels; skipping it."
+            )
+            crosstalk_method = "none"
     max_unique_bases = min(len(iss_cycles), maxed.sizes["c"])
     if (
         crosstalk_method != "none"
@@ -1082,11 +1222,31 @@ def reads_pipeline(
     if os.environ.get("SCALLOPS_IMAGE_SCALE") == "1":
         bases_array_reads = bases_array_reads.astype(int)
 
-    df_reads = decode_max(bases_array_reads, barcodes=df_barcode)
+    custom_metadata["scallops"]["decoder"] = decoder
+    if encoding is not None:
+        custom_metadata["scallops"]["encoding"] = {
+            base: "".join(str(b) for b in bits) for base, bits in encoding
+        }
+        if decoder == "max" and any(sum(bits) == 0 for _, bits in encoding):
+            custom_metadata["scallops"]["dark_base_threshold"] = dark_base_threshold
+    df_reads = _decode_reads(
+        bases_array_reads,
+        barcodes=df_barcode,
+        decoder=decoder,
+        encoding=encoding,
+        dark_base_threshold=dark_base_threshold,
+    )
 
+    df_reads_uncorrected = df_reads
+    # passed to both correct_mismatches and thresholds_from_decoys, so the decoy
+    # estimate sees the same library matches as the reads the threshold filters
+    delta_mismatches = 1
     if n_mismatches is not None and n_mismatches > 0:
         df_reads = correct_mismatches(
-            reads=df_reads, barcodes=df_barcode, n_mismatches=n_mismatches
+            reads=df_reads,
+            barcodes=df_barcode,
+            n_mismatches=n_mismatches,
+            delta_mismatches=delta_mismatches,
         )
     reads_to_labels_query = ["(label > 0)"]
     if read_filter is not None:
@@ -1102,7 +1262,65 @@ def reads_pipeline(
                 "`barcode_match` column not found in reads - including both matches "
                 "and mismatches"
             )
-    if threshold_peaks == "auto":
+    threshold_peaks_method = _resolve_threshold_peaks_method(
+        threshold_peaks_method, decoder
+    )
+    if threshold_peaks == "auto" and threshold_peaks_method == "decoy":
+        if max_false_match_rate is None:
+            max_false_match_rate = (
+                0.05 if false_match_rate_criterion == "local" else 0.01
+            )
+        # decoy matches are needed, so don't filter by barcode_match
+        decoy_query = [q for q in reads_to_labels_query if q != "barcode_match"]
+        peak_thresholds_lower_df = thresholds_from_decoys(
+            df_reads_uncorrected.query(" & ".join(decoy_query))[["barcode", "peak"]],
+            barcodes=df_barcode["barcode"],
+            n_mismatches=n_mismatches or 0,
+            delta_mismatches=delta_mismatches,
+        )
+        selected = select_threshold_from_decoys(
+            peak_thresholds_lower_df,
+            max_false_match_rate=max_false_match_rate,
+            criterion=false_match_rate_criterion,
+        )
+        peak_thresholds_lower_df["selected"] = False
+        if selected is not None:
+            peak_thresholds_lower_df.loc[selected.name, "selected"] = True
+        custom_metadata["scallops"]["threshold_peaks_method"] = "decoy"
+        custom_metadata["scallops"]["false_match_rate_criterion"] = (
+            false_match_rate_criterion
+        )
+        custom_metadata["scallops"]["max_false_match_rate"] = max_false_match_rate
+        peak_thresholds_lower_df.to_parquet(
+            f"{output_dir}spots{file_separator}{image_key}-peak-labels.parquet",
+            index=False,
+        )
+        # estimate for the reads kept: at the selected threshold, or with no threshold
+        # (the first row, threshold -inf, keeps all reads)
+        kept = selected if selected is not None else peak_thresholds_lower_df.iloc[0]
+        false_match_rate = kept["false_match_rate"]
+        if not np.isnan(false_match_rate):
+            custom_metadata["scallops"]["false_match_rate"] = false_match_rate
+            logger.info(f"Estimated false match rate: {false_match_rate:.2%}.")
+        rate_below = kept["false_match_rate_below"]
+        if not np.isnan(rate_below):
+            custom_metadata["scallops"]["false_match_rate_below"] = rate_below
+            logger.info(
+                "Estimated false match rate of the library matches discarded by the "
+                f"peak threshold: {rate_below:.2%}."
+            )
+        if selected is None:
+            threshold_peaks = None  # select_threshold_from_decoys logged why
+        elif np.isneginf(selected["threshold"]):
+            logger.info("All reads reach the false match rate; not filtering by peak.")
+            threshold_peaks = None
+        else:
+            threshold_peaks = float(selected["threshold"])
+            logger.info(
+                f"Threshold peaks for assigning reads to labels: {threshold_peaks:.2f}."
+            )
+            custom_metadata["scallops"]["threshold_peaks"] = threshold_peaks
+    elif threshold_peaks == "auto":
         peak_thresholds_lower_df = peak_thresholds_from_reads(
             df_reads.query(" & ".join(reads_to_labels_query)).compute()
         )
@@ -1207,6 +1425,57 @@ def reads_pipeline(
     return delayed_results
 
 
+def _resolve_threshold_peaks_method(
+    method: Literal["quality", "decoy"] | None, decoder: str
+) -> Literal["quality", "decoy"]:
+    """Return the peak threshold method, defaulting by decoder.
+
+    The "quality" method counts reads with Q_mean >= 60 as good, which is the Q cap of
+    the "mixture", "se", and "polar" decoders, so their default is "decoy".
+
+    :param method: Method given by the user, or None for the default.
+    :param decoder: Decoder name.
+    :return: "quality" or "decoy".
+    """
+    if method is not None:
+        return method
+    return "quality" if decoder == "max" else "decoy"
+
+
+def _check_decoy_options(arguments: argparse.Namespace) -> None:
+    """Validate the decoy options when the decoy method is used, and warn when they are
+    given but it is not.
+
+    :param arguments: Parsed ``pooled-sbs reads`` arguments.
+    :raises ValueError: If ``--max-false-match-rate`` is used and not in (0, 1].
+    """
+    method = _resolve_threshold_peaks_method(
+        arguments.threshold_peaks_method, arguments.decoder
+    )
+    decoy_auto = arguments.threshold_peaks == "auto" and method == "decoy"
+    if arguments.threshold_peaks_method == "decoy" and not decoy_auto:
+        logger.warning(
+            "--threshold-peaks-method decoy has no effect unless --threshold-peaks is "
+            f"auto (got {arguments.threshold_peaks!r})."
+        )
+    ignored = [
+        option
+        for option, value in [
+            ("--false-match-rate-criterion", arguments.false_match_rate_criterion),
+            ("--max-false-match-rate", arguments.max_false_match_rate),
+        ]
+        if value is not None
+    ]
+    if ignored and not decoy_auto:
+        logger.warning(
+            f"{' and '.join(ignored)} only apply with --threshold-peaks auto "
+            "--threshold-peaks-method decoy; ignored."
+        )
+    rate = arguments.max_false_match_rate
+    if decoy_auto and rate is not None and not 0 < rate <= 1:
+        raise ValueError(f"--max-false-match-rate must be in (0, 1], got {rate}")
+
+
 def reads_main(arguments: argparse.Namespace):
     """Main function for processing reads in the scallops CLI. This function orchestrates the
     processing of reads, handling various parameters and saving the results to the specified output
@@ -1279,6 +1548,10 @@ def reads_main(arguments: argparse.Namespace):
     crosstalk_n_reads = arguments.crosstalk_nreads
 
     bases = list(arguments.bases)
+    _check_decoy_options(arguments)
+    encoding = arguments.encoding
+    if encoding is not None:
+        _validate_encoding(encoding, n_channels=len(bases), decoder=arguments.decoder)
     crosstalk_correction_method = arguments.crosstalk_correction_method
     force = arguments.force
     crosstalk_correction_method_args: dict[str, Any] = dict()
@@ -1335,4 +1608,11 @@ def reads_main(arguments: argparse.Namespace):
                 crosstalk_n_reads=crosstalk_n_reads,
                 read_chunk_size=arguments.read_chunk_size,
                 crosstalk_min_unique_bases=arguments.crosstalk_min_unique_bases,
+                decoder=arguments.decoder,
+                encoding=encoding,
+                dark_base_threshold=arguments.dark_base_threshold,
+                threshold_peaks_method=arguments.threshold_peaks_method,
+                max_false_match_rate=arguments.max_false_match_rate,
+                false_match_rate_criterion=arguments.false_match_rate_criterion
+                or "local",
             )

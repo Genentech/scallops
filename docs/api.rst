@@ -147,7 +147,9 @@ Filter the sequencing images, find candidate spots, and choose a peak threshold.
     scallops.spots.normalize_base_intensities
     scallops.spots.peak_thresholds_from_bases
     scallops.spots.peak_thresholds_from_reads
+    scallops.spots.select_threshold_from_decoys
     scallops.spots.std
+    scallops.spots.thresholds_from_decoys
     scallops.spots.transform_log
 
 Base Calling
@@ -175,7 +177,14 @@ barcodes, assign barcodes to labels, and join the result with phenotype tables.
     scallops.reads.barcode_n_unique_bases
     scallops.reads.barcode_to_prefix
     scallops.reads.correct_mismatches
+    scallops.reads.decode_mixture
+    scallops.reads.decode_max
+    scallops.reads.decode_polar
+    scallops.reads.decode_se
+    scallops.reads.fit_base_mixture
+    scallops.reads.longest_homopolymer_run
     scallops.reads.make_decoy_barcodes
+    scallops.reads.make_encoding
     scallops.reads.merge_sbs_phenotype
 
 Quality Control
