@@ -90,10 +90,40 @@ def test_meta_analysis_mannwhitneyu():
     combined_p_value, combined_effect_size = fixed_effects_meta_analysis_mannwhitneyu(
         U_statistics, sample_sizes
     )
-    # Check  combined p-value
-    np.testing.assert_almost_equal(combined_p_value, 0.82222508)
+    # U values far below n1 * n2 / 2 are a strong signal
+    np.testing.assert_allclose(combined_p_value, 1.9403184e-54, rtol=1e-6)
     # Check combined effect size
     np.testing.assert_almost_equal(combined_effect_size, 23.36891079)
+
+
+@pytest.mark.stats
+def test_meta_analysis_mannwhitneyu_null():
+    sample_sizes = [(50, 50), (60, 60), (70, 70)]
+    # every U sits exactly on its null mean, so there is no effect
+    combined_p_value, _ = fixed_effects_meta_analysis_mannwhitneyu(
+        [1250, 1800, 2450], sample_sizes
+    )
+    np.testing.assert_almost_equal(combined_p_value, 1.0)
+    # small shifts above the null mean should not be significant
+    combined_p_value, _ = fixed_effects_meta_analysis_mannwhitneyu(
+        [1300, 1900, 2600], sample_sizes
+    )
+    np.testing.assert_allclose(combined_p_value, 0.42102630, rtol=1e-6)
+    # the same shifts below the null mean give the same two-tailed p-value
+    combined_p_value, _ = fixed_effects_meta_analysis_mannwhitneyu(
+        [1200, 1700, 2300], sample_sizes
+    )
+    np.testing.assert_allclose(combined_p_value, 0.42102630, rtol=1e-6)
+
+
+@pytest.mark.stats
+def test_meta_analysis_mannwhitneyu_zero_u():
+    sample_sizes = [(50, 50), (60, 60), (70, 70)]
+    # U == 0 is the strongest possible effect, so it must not be dropped
+    combined_p_value, _ = fixed_effects_meta_analysis_mannwhitneyu(
+        [0, 1800, 2450], sample_sizes
+    )
+    np.testing.assert_allclose(combined_p_value, 6.4637319e-10, rtol=1e-6)
 
 
 @pytest.mark.stats
