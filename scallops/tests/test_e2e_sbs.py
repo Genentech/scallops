@@ -690,6 +690,10 @@ def test_spot_detect_deep_then_reads(tmp_path, monkeypatch):
             "--image-pattern=10X_c{t}-SBS-{t}/{mag}X_c{t}-{exp}-{t}_{well}_Tile-{tile}.{datatype}.tif",
             "--spot-detection-method",
             "spotiflow",
+            # run in this process, where the fake spotiflow is installed: worker
+            # processes of a distributed cluster would import the real package
+            "--client",
+            "none",
         ],
         [
             "reads",
