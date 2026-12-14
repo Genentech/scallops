@@ -145,7 +145,9 @@ def spot_detection_pipeline(
     :param iss_channels: List of channel indices used for ISS sequencing.
     :param max_filter_width: Maximum filter width used in spot detection.
     :param z_index: Either 'max' or z-index
-    :param sigma_log: Sigma parameter for log transformation in spot detection.
+    :param sigma_log: Sigma (or sigmas) of the Laplacian-of-Gaussian filter. With
+        several values, peaks at different sigmas within 1 pixel are merged (see
+        :func:`~scallops.spots.find_peaks`); deep-learning methods take one value.
     :param save_keys: List of keys specifying which results to save.
     :param cycles: Optional list of cycle indices to process.
     :param percentile_min: Minimum percentile for normalization
@@ -153,7 +155,7 @@ def spot_detection_pipeline(
     :param eps: Small value added to the denominator for normalization
     :param force: Whether to overwrite existing output
     :param chunks: Tuple specifying chunking size for ISS image.
-    :param peak_neighborhood_size: Peak neighborhood size
+    :param peak_neighborhood_size: Peak neighborhood size (LoG method only)
     :param no_version: Whether to skip version/CLI information in output.
     :param spot_detection_method: Spot detection method to use.
     :param spot_detection_n_cycles: Number of cycles to use for spot detection.
@@ -198,59 +200,61 @@ def spot_detection_pipeline(
             image.data, pmin=percentile_min, pmax=percentile_max, eps=eps
         )
 
-    loged = None
-    std_arr = None
-    maxed = None
     cycles_spot_detection = (
         None if spot_detection_n_cycles is None else np.arange(spot_detection_n_cycles)
     )
+    sigma_log_array = np.array(sigma_log)
+    if sigma_log_array.ndim == 0:
+        sigma_log_array = np.expand_dims(sigma_log_array, 0)
+    # repeated sigmas would give a non-unique sigma coordinate
+    sigma_log_array = pd.unique(sigma_log_array)
+    deep_image = None
     if spot_detection_method != "log":
-        peaks = _find_peaks_deep(
-            image.isel(t=cycles_spot_detection)
-            if cycles_spot_detection is not None
-            else image,
-            peak_neighborhood_size,
-            method=spot_detection_method,
-        )
-    else:
-        sigma_log_array = np.array(sigma_log)
-        if sigma_log_array.ndim == 0:
-            sigma_log_array = np.expand_dims(sigma_log_array, 0)
-        loged_list = []
-        maxed_list = []
-        std_arr_list = []
-        peaks_list = []
-        for sigma in sigma_log_array:
-            if match_ops_image_scale:
-                # include DAPI channel to match ops rescaling
-                loged = transform_log(image, sigma=sigma)
-                loged = loged.isel(c=iss_channels)
-            else:
-                loged = transform_log(image, sigma=sigma)
-
-            maxed = max_filter(loged, max_filter_width)
-            std_arr = std(
-                loged.isel(t=cycles_spot_detection)
-                if cycles_spot_detection is not None
-                else loged
+        if len(sigma_log_array) > 1:
+            raise ValueError(
+                f"Spot detection method {spot_detection_method} takes one --sigma-log "
+                "value (for the `max` image the reads are measured on)"
             )
-            peaks = find_peaks(std_arr, peak_neighborhood_size)
-            loged_list.append(loged)
-            maxed_list.append(maxed)
-            std_arr_list.append(std_arr)
-            peaks_list.append(peaks)
-        loged = (
-            xr.concat(loged_list, dim="sigma") if len(loged_list) > 1 else loged_list[0]
+        deep_image = image.isel(c=iss_channels) if match_ops_image_scale else image
+        if cycles_spot_detection is not None:
+            deep_image = deep_image.isel(t=cycles_spot_detection)
+    # transform_log works in float; convert once rather than once per sigma
+    image = image.copy(data=image.data.astype(float))
+    loged_list = []
+    maxed_list = []
+    std_arr_list = []
+    for sigma in sigma_log_array:
+        if match_ops_image_scale:
+            # include DAPI channel to match ops rescaling
+            loged = transform_log(image, sigma=sigma)
+            loged = loged.isel(c=iss_channels)
+        else:
+            loged = transform_log(image, sigma=sigma)
+
+        maxed = max_filter(loged, max_filter_width)
+        std_arr = std(
+            loged.isel(t=cycles_spot_detection)
+            if cycles_spot_detection is not None
+            else loged
         )
-        maxed = (
-            xr.concat(maxed_list, dim="sigma") if len(maxed_list) > 1 else maxed_list[0]
-        )
-        std_arr = (
-            xr.concat(std_arr_list, dim="sigma")
-            if len(std_arr_list) > 1
-            else std_arr_list[0]
-        )
-        peaks = dd.concat(peaks_list) if len(peaks_list) > 1 else peaks_list[0]
+        loged_list.append(loged)
+        maxed_list.append(maxed)
+        std_arr_list.append(std_arr)
+    loged = xr.concat(loged_list, dim="sigma") if len(loged_list) > 1 else loged_list[0]
+    maxed = xr.concat(maxed_list, dim="sigma") if len(maxed_list) > 1 else maxed_list[0]
+    std_arr = (
+        xr.concat(std_arr_list, dim="sigma")
+        if len(std_arr_list) > 1
+        else std_arr_list[0]
+    )
+    if spot_detection_method != "log":
+        assert deep_image is not None
+        # the reads are measured on `max`, as with the LoG method
+        peaks = _find_peaks_deep(deep_image, method=spot_detection_method)
+    else:
+        # with several sigmas, find_peaks merges a spot found at several sigmas into one
+        # peak, at the sigma with the highest value
+        peaks = find_peaks(std_arr, peak_neighborhood_size)
     dask_delayed: list = []
     compute = True
     metadata = cli_metadata() if not no_version else dict()
