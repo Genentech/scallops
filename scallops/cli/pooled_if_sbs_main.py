@@ -393,7 +393,10 @@ def _create_spot_detect_parser(subparsers, default_help):
     parser.add_argument(
         "--sigma-log",
         dest="sigma_log",
-        help="Size of gaussian kernel used in Laplacian-of-Gaussian filter",
+        help="Size of gaussian kernel used in Laplacian-of-Gaussian filter. With "
+        "several values, peaks are found at each sigma, then peaks at different sigmas "
+        "within 1 pixel of each other are merged, keeping the one with the largest "
+        "peak value, so a spot found at several sigmas is reported once.",
         nargs="+",
         default=1,
         type=float,
@@ -401,7 +404,9 @@ def _create_spot_detect_parser(subparsers, default_help):
     parser.add_argument(
         "--peak-neighborhood-size",
         dest="peak_neighborhood_size",
-        help="Neighborhood size for peak detection",
+        help="Neighborhood size for peak detection (at least 2). The "
+        "peak value is the maximum minus the minimum of the std image in this "
+        "neighborhood.",
         default=5,
         type=int,
     )

@@ -305,6 +305,26 @@ def test_write_zarr_attrs_coords_spacing(tmp_path, zarr_format, use_dask):
 
 
 @pytest.mark.io
+def test_write_zarr_src_groups(tmp_path):
+    # gh-197: an image read from zarr with a pattern such as "{well}-{t}" has one
+    # source zarr group per timepoint in attrs["src"]. Each group must be written as
+    # its own string. Formatting the whole list for every entry made the metadata
+    # grow about 2.5x per timepoint.
+    src = [zarr.group() for _ in range(12)]
+    expected = [str(g) for g in src]
+    data = xr.DataArray(
+        np.zeros((len(src), 2, 2), dtype=np.uint8),
+        dims=["t", "y", "x"],
+        attrs={"src": src},
+    )
+    zarr_path = str(tmp_path / "test.zarr")
+    _write_zarr_image("foo", open_ome_zarr(zarr_path), data, zarr_format="zarr")
+    img = read_image(f"{zarr_path}/images/foo", dask=False)
+    assert img.attrs["src"] == expected
+    assert all(isinstance(g, zarr.Group) for g in data.attrs["src"])  # not mutated
+
+
+@pytest.mark.io
 def test_write_non_ome_zarr_image_no_dims(tmp_path):
     a = np.ones((3, 2))
     zarr_path = str(tmp_path / "test.zarr")

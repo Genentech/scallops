@@ -4,6 +4,7 @@ import shlex
 import subprocess
 from collections.abc import Callable
 from contextlib import ExitStack
+from typing import override
 
 from WDL._util import StructuredLogMessage as _
 from WDL._util import TailLogger
@@ -19,6 +20,29 @@ class LocalRunner(SubprocessBase):
     @property
     def cli_name(self) -> str:
         return "cli"
+
+    @override
+    @classmethod
+    def detect_resource_limits(
+        cls, cfg: config.Loader, logger: logging.Logger
+    ) -> dict[str, int]:
+        if not cls._resource_limits:
+            from dask.system import CPU_COUNT
+            from distributed.system import MEMORY_LIMIT
+
+            cls._resource_limits = {
+                "cpu": CPU_COUNT,
+                "mem_bytes": MEMORY_LIMIT,
+            }
+            logger.info(
+                _(
+                    "detected host resources",
+                    cpu=cls._resource_limits["cpu"],
+                    mem_bytes=cls._resource_limits["mem_bytes"],
+                )
+            )
+            _SubprocessScheduler.global_init(cls._resource_limits)
+        return cls._resource_limits
 
     def _run_invocation(
         self, logger: logging.Logger, cleanup: ExitStack, image: str

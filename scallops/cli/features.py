@@ -435,6 +435,21 @@ def single_feature(
     return []
 
 
+# Threads per worker each feature asks for in the default local cluster (see
+# _default_threads_per_worker); features not listed ask for 1.
+_FEATURE_THREADS = {
+    # measured on the whole image, in rounds whose tasks share large grid blocks
+    "granularity": 8,
+    "sizeshape": 4,
+    "intensity": 4,
+    "intensitydistribution": 4,
+    "intensitydistributionzernike": 4,
+    "haralick": 4,
+    "colocalization": 4,
+    "correlationpearsonbox": 2,
+}
+
+
 def _default_threads_per_worker(features: Iterable[str]) -> int:
     """Threads per worker of the default local cluster: the largest divisor of
     the CPU count that is at most the most any requested feature asks for, so
@@ -442,22 +457,22 @@ def _default_threads_per_worker(features: Iterable[str]) -> int:
     ``granularity`` is measured on the
     whole image, in rounds whose tasks share large grid blocks, so it uses few
     workers with many threads (8): fewer, larger workers move fewer blocks
-    between processes and each holds a larger share of memory. ``sizeshape`` and
-    ``intensitydistributionzernike`` use 4, ``correlationpearsonbox`` 2, and
-    other features 1.
+    between processes and each holds a larger share of memory. Features measured
+    with cp_measure's numba kernels, which release the GIL (``sizeshape``,
+    ``intensity``, ``intensitydistribution``, ``intensitydistributionzernike``,
+    ``haralick`` and ``colocalization``), use 4, ``correlationpearsonbox`` 2, and
+    other features, which hold the GIL for most of their work, 1.
 
     :param features: Requested feature names.
     :return: Threads per worker.
     """
-    threads = 1
-    for feature in normalize_features(features):
-        kind = feature.split("_")[0]
-        if kind == "granularity":
-            threads = max(threads, 8)
-        elif kind in ("sizeshape", "intensitydistributionzernike"):
-            threads = max(threads, 4)
-        elif kind.startswith("correlationpearsonbox"):
-            threads = max(threads, 2)
+    threads = max(
+        (
+            _FEATURE_THREADS.get(f.split("_")[0], 1)
+            for f in normalize_features(features)
+        ),
+        default=1,
+    )
     cpus = max(1, _cpu_count())
     return max(d for d in range(1, min(threads, cpus) + 1) if cpus % d == 0)
 
