@@ -237,10 +237,19 @@ def test_spot_detect_multi_sigma(tmp_path):
     df1 = pd.read_parquet(str(tmp_path / "reads1" / "reads" / "A1-102.parquet"))
     df2 = pd.read_parquet(str(tmp_path / "reads2" / "reads" / "A1-102.parquet"))
     df3 = pd.read_parquet(str(tmp_path / "reads1-2" / "reads" / "A1-102.parquet"))
+    # with several sigmas, each spot is found once, at its best sigma
+    assert not df3.duplicated(["y", "x"]).any()
+    assert set(df3["sigma"]) == {1.0, 2.0}
+    assert len(df3) < len(df1) + len(df2)
+    # each read is called as at the same position in the run with only its sigma
     df1_2 = pd.concat((df1, df2))
-    pd.testing.assert_frame_equal(
-        df1_2.reset_index(drop=True), df3.reset_index(drop=True)[df1_2.columns]
-    )
+    merged = df3.merge(df1_2, on=["y", "x", "sigma"], suffixes=("", "_single"))
+    assert len(merged) == len(df3)
+    for c in ["label", "barcode", "barcode_match"]:
+        pd.testing.assert_series_equal(
+            merged[c], merged[f"{c}_single"], check_names=False
+        )
+    np.testing.assert_allclose(np.stack(merged["Q"]), np.stack(merged["Q_single"]))
 
 
 @pytest.mark.cli_spot
@@ -636,3 +645,76 @@ def test_e2e_cli(tmp_path, group_by_tile):
 
     for suffix1, suffix2, image_path in images_diff:
         diff_sbs_output_images(suffix1, suffix2, image_path, group_by_tile)
+
+
+@pytest.mark.cli_e2e
+def test_spot_detect_deep_then_reads(tmp_path, monkeypatch):
+    # a deep-learning spot detection method writes the `max` image, so reads can run
+    import sys
+    from types import ModuleType
+
+    import scallops.__main__
+    from scallops.tests.test_spots import _FakeSpotiflow
+
+    module, model_module = ModuleType("spotiflow"), ModuleType("spotiflow.model")
+    model_module.Spotiflow = _FakeSpotiflow
+    module.model = model_module
+    monkeypatch.setitem(sys.modules, "spotiflow", module)
+    monkeypatch.setitem(sys.modules, "spotiflow.model", model_module)
+
+    segment_path = str(tmp_path / "segment.zarr")
+    exp = Experiment()
+    exp.labels["A1-102-cell"] = (
+        read_image(str(data_path.joinpath("process_fig4", "10X_A1_Tile-102.cells.tif")))
+        .squeeze()
+        .data
+    )
+    exp.save(segment_path)
+    spot_detect_zarr = str(tmp_path / "spot_detect.zarr")
+    reads_output = str(tmp_path / "reads")
+    commands = [
+        [
+            "spot-detect",
+            "--images",
+            str(data_path.joinpath("experimentC", "input")),
+            "--channel",
+            "1",
+            "2",
+            "3",
+            "4",
+            "--output=" + spot_detect_zarr,
+            "--subset=A1-102",
+            "--groupby",
+            "well",
+            "tile",
+            "--image-pattern=10X_c{t}-SBS-{t}/{mag}X_c{t}-{exp}-{t}_{well}_Tile-{tile}.{datatype}.tif",
+            "--spot-detection-method",
+            "spotiflow",
+            # run in this process, where the fake spotiflow is installed: worker
+            # processes of a distributed cluster would import the real package
+            "--client",
+            "none",
+        ],
+        [
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--threshold-peaks",
+            "0",
+            "--crosstalk-correction-method",
+            "none",
+            "--output=" + reads_output,
+            "--label-name",
+            "cell",
+        ],
+    ]
+    for command in commands:
+        monkeypatch.setattr(sys, "argv", ["scallops", "pooled-sbs"] + command)
+        scallops.__main__.main()
+    assert os.path.exists(os.path.join(spot_detect_zarr, "images", "A1-102-max"))
+    reads = pd.read_parquet(os.path.join(reads_output, "reads", "A1-102.parquet"))
+    assert len(reads) > 0
