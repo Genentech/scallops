@@ -3,6 +3,9 @@ Release Notes
 *****************
 
 * Unreleased
+    * ``scallops pooled-sbs spot-detect`` with several ``--sigma-log`` values reports each
+      spot once. Peaks are still found at each sigma, but peaks at different sigmas within 1
+      pixel of each other are merged, keeping the one with the largest ``peak`` value.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
       ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted
