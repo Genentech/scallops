@@ -34,6 +34,9 @@ Release Notes
       ``local``, 0.01 for ``overall``) control the decoy threshold. The same method is
       available as ``scallops.spots.thresholds_from_decoys`` and
       ``scallops.spots.select_threshold_from_decoys``.
+    * ``scallops pooled-sbs spot-detect`` with several ``--sigma-log`` values reports each
+      spot once. Peaks are still found at each sigma, but peaks at different sigmas within 1
+      pixel of each other are merged, keeping the one with the largest ``peak`` value.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
       ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted
