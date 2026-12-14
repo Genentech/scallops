@@ -256,7 +256,7 @@ def spot_detection_pipeline(
         # peak, at the sigma with the highest value
         peaks = find_peaks(std_arr, peak_neighborhood_size)
     dask_delayed: list = []
-    compute = True
+    compute = False
     metadata = cli_metadata() if not no_version else dict()
     metadata["image_metadata"] = image_metadata
     if "log" in save_keys and loged is not None:

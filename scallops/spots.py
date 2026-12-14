@@ -798,7 +798,8 @@ def _peaks_block_to_dataframe(
     :return: One row per nonzero value with a column per dimension and coordinate, then
         `peak`, indexed by the position in the flattened whole array.
     """
-    index = tuple(i + o for i, o in zip(np.nonzero(block), offsets))
+    nz = np.nonzero(block)
+    index = tuple(i + o for i, o in zip(nz, offsets))
     position = dict(zip(dims, index))
     columns: dict[str, NDArray] = {}
     for d in dims:
@@ -808,7 +809,7 @@ def _peaks_block_to_dataframe(
             columns[name] = np.broadcast_to(
                 values[tuple(position[d] for d in coord_dims)], index[0].shape
             )
-    columns["peak"] = block[np.nonzero(block)]
+    columns["peak"] = block[nz]
     return pd.DataFrame(columns, index=np.ravel_multi_index(index, shape))
 
 
