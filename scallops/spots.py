@@ -70,23 +70,24 @@ def std(
     :return: Standard deviation score for each pixel. Reduces only `t` (and `c`, via
         `channel_agg_method`, if present); any `z` or `sigma` dimension is first squeezed if it
         has size 1, but otherwise remains in the output, so the result is `(y, x)` only when every
-        other dimension has size 1.
+        other dimension has size 1. NaNs are not skipped: a NaN input gives a NaN output.
     """
     assert channel_agg_method in ["mean", "median", "sum"]
     data = data.squeeze()
-
+    # LoG output has no NaNs; skipping the NaN handling makes the reductions about
+    # twice as fast
     if "t" in data.dims:
-        x = data.std(dim="t")
+        x = data.std(dim="t", skipna=False)
         if "c" in data.dims:
             if channel_agg_method == "mean":
-                return x.mean(dim="c")
+                return x.mean(dim="c", skipna=False)
             elif channel_agg_method == "median":
-                return x.median(dim="c")
+                return x.median(dim="c", skipna=False)
             else:
-                return x.sum(dim="c")
+                return x.sum(dim="c", skipna=False)
         return x
     elif "c" in data.dims:
-        return data.std(dim="c")
+        return data.std(dim="c", skipna=False)
     else:
         raise ValueError("Unexpected input data.")
 
