@@ -82,23 +82,24 @@ def std(
     :return: Standard deviation score for each pixel. Reduces only `t` (and `c`, via
         `channel_agg_method`, if present); any `z` or `sigma` dimension is first squeezed if it
         has size 1, but otherwise remains in the output, so the result is `(y, x)` only when every
-        other dimension has size 1.
+        other dimension has size 1. NaNs are not skipped: a NaN input gives a NaN output.
     """
     assert channel_agg_method in ["mean", "median", "sum"]
     data = data.squeeze()
-
+    # LoG output has no NaNs; skipping the NaN handling makes the reductions about
+    # twice as fast
     if "t" in data.dims:
-        x = data.std(dim="t")
+        x = data.std(dim="t", skipna=False)
         if "c" in data.dims:
             if channel_agg_method == "mean":
-                return x.mean(dim="c")
+                return x.mean(dim="c", skipna=False)
             elif channel_agg_method == "median":
-                return x.median(dim="c")
+                return x.median(dim="c", skipna=False)
             else:
-                return x.sum(dim="c")
+                return x.sum(dim="c", skipna=False)
         return x
     elif "c" in data.dims:
-        return data.std(dim="c")
+        return data.std(dim="c", skipna=False)
     else:
         raise ValueError("Unexpected input data.")
 
@@ -2003,7 +2004,8 @@ def _peaks_block_to_dataframe(
     :return: One row per nonzero value with a column per dimension and coordinate, then
         `peak`, indexed by the position in the flattened whole array.
     """
-    index = tuple(i + o for i, o in zip(np.nonzero(block), offsets))
+    nz = np.nonzero(block)
+    index = tuple(i + o for i, o in zip(nz, offsets))
     position = dict(zip(dims, index))
     columns: dict[str, NDArray] = {}
     for d in dims:
@@ -2013,7 +2015,7 @@ def _peaks_block_to_dataframe(
             columns[name] = np.broadcast_to(
                 values[tuple(position[d] for d in coord_dims)], index[0].shape
             )
-    columns["peak"] = block[np.nonzero(block)]
+    columns["peak"] = block[nz]
     return pd.DataFrame(columns, index=np.ravel_multi_index(index, shape))
 
 
