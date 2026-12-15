@@ -8,6 +8,7 @@ reads calling, and merging of single-cell sequencing (SCS) and phenotype data.
 """
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -54,6 +55,8 @@ from scallops.io import (
     write_anndata_zarr,
 )
 from scallops.reads import (
+    MIXTURE_BARCODE_DEFAULTS,
+    _label_lookup,
     apply_channel_crosstalk_matrix,
     assign_barcodes_to_labels,
     barcode_n_unique_bases,
@@ -69,6 +72,7 @@ from scallops.reads import (
     peaks_to_bases,
 )
 from scallops.spots import (
+    _default_decoys,
     _find_peaks_deep,
     find_peaks,
     max_filter,
@@ -893,6 +897,7 @@ def _decode_reads(
     decoder: Literal["max", "mixture", "polar", "se"],
     encoding: list[tuple[str, tuple[int, ...]]] | None = None,
     dark_base_threshold: float = 0.2,
+    mixture_kwargs: dict | None = None,
 ) -> pd.DataFrame | dd.DataFrame:
     """Call reads with the given decoder.
 
@@ -903,6 +908,8 @@ def _decode_reads(
         None means each channel is the base named by ``spots.c``.
     :param dark_base_threshold: For "max", call the base that fires no channel when
         every channel is below this fraction of the spot's maximum intensity.
+    :param mixture_kwargs: For "mixture", keywords passed to
+        :func:`~scallops.reads.decode_mixture` (fit settings).
     :return: The reads data frame.
     """
     if decoder == "max":
@@ -930,14 +937,11 @@ def _decode_reads(
     )
     if decoder not in decode_funcs:
         raise ValueError(f"Unknown decoder: {decoder}")
-    if encoding is None:
-        return decode_funcs[decoder](spots, barcodes=barcodes)
-    return decode_funcs[decoder](
-        spots,
-        barcodes=barcodes,
-        encoding=np.array([bits for _, bits in encoding], dtype=float),
-        base_labels=[base for base, _ in encoding],
-    )
+    kwargs = dict(mixture_kwargs or {}) if decoder == "mixture" else {}
+    if encoding is not None:
+        kwargs["encoding"] = np.array([bits for _, bits in encoding], dtype=float)
+        kwargs["base_labels"] = [base for base, _ in encoding]
+    return decode_funcs[decoder](spots, barcodes=barcodes, **kwargs)
 
 
 def reads_pipeline(
@@ -968,9 +972,12 @@ def reads_pipeline(
     decoder: Literal["max", "mixture", "polar", "se"] = "max",
     encoding: list[tuple[str, tuple[int, ...]]] | None = None,
     dark_base_threshold: float = 0.2,
+    mixture_kwargs: dict | None = None,
     threshold_peaks_method: Literal["quality", "decoy"] | None = None,
     max_false_match_rate: float | None = None,
     false_match_rate_criterion: Literal["local", "overall"] = "local",
+    decoy_threshold_reads: Literal["corrected", "exact"] = "corrected",
+    mismatch_method: Literal["hamming", "likelihood"] = "hamming",
 ):
     """Run the reads pipeline.
 
@@ -1017,6 +1024,9 @@ def reads_pipeline(
     :param dark_base_threshold: For the "max" decoder, call the base that fires no
         channel in a cycle when every channel is below this fraction of the spot's
         maximum intensity across all cycles.
+    :param mixture_kwargs: For the "mixture" decoder, fit settings passed to
+        :func:`~scallops.reads.decode_mixture`; recorded in the output metadata as
+        ``mixture_fit``.
     :param threshold_peaks_method: How `threshold_peaks="auto"` is chosen: "quality"
         (:func:`~scallops.spots.peak_thresholds_from_reads`, from quality scores) or
         "decoy" (:func:`~scallops.spots.thresholds_from_decoys`, from the
@@ -1028,7 +1038,24 @@ def reads_pipeline(
         :func:`~scallops.spots.select_threshold_from_decoys`).
     :param false_match_rate_criterion: For the "decoy" method, "local" or "overall"
         (see :func:`~scallops.spots.select_threshold_from_decoys`).
+    :param decoy_threshold_reads: For the "decoy" method with `n_mismatches`:
+        "corrected" (default) chooses the threshold from the reads after mismatch
+        correction, "exact" from exact library matches only (as without correction);
+        reads corrected to the library are kept above the threshold either way.  The
+        estimated false match rates recorded are then those of the exact matches.
+    :param mismatch_method: With `n_mismatches`, "hamming" (default) corrects calls
+        with :func:`~scallops.reads.correct_mismatches`; "likelihood" (mixture
+        decoder only, `n_mismatches` 1 or 2) decodes them against the library and decoys by the posteriors
+        of their bases (``library_mismatches`` in
+        :func:`~scallops.reads.decode_mixture`), and chooses the decoy threshold from
+        exact matches.  ``false_match_rate`` in the metadata is then that of the
+        exact matches kept; ``false_match_rate_corrected`` estimates the reads
+        decoded to the library from those decoded to its decoys, and
+        ``false_match_rate_kept`` all library matches kept.
     """
+    # checked before the spots are gathered and the model fit
+    if mismatch_method == "likelihood":
+        _check_likelihood_options(decoder, n_mismatches)
 
     if not force:
         # outputs are written together, so skip only if all of them are complete
@@ -1233,19 +1260,70 @@ def reads_pipeline(
         }
         if decoder == "max" and any(sum(bits) == 0 for _, bits in encoding):
             custom_metadata["scallops"]["dark_base_threshold"] = dark_base_threshold
+    if decoder == "mixture" and mixture_kwargs:
+        custom_metadata["scallops"]["mixture_fit"] = {
+            k: list(v) if isinstance(v, tuple) else v for k, v in mixture_kwargs.items()
+        }
+    likelihood = mismatch_method == "likelihood"
+    # the fit settings used, after "auto" and "search" are resolved
+    fit_info: dict[str, Any] = {}
+    decode_kwargs = (
+        dict(mixture_kwargs or {}, fit_info=fit_info) if decoder == "mixture" else None
+    )
+    if likelihood:
+        assert n_mismatches is not None  # likelihood needs n_mismatches
+        # only the barcodes reads can be decoded to (decode_mixture drops the
+        # others); decoys built from others would be the wrong length or bases, and
+        # both would skew the false match rates estimated from the decoys
+        library = _decodable_library(
+            df_barcode["barcode"],
+            (
+                [base for base, _ in encoding]
+                if encoding is not None
+                else list(bases_array_reads.coords["c"].values)
+            ),
+            len(iss_cycles),
+        )
+        likelihood_library = library
+        likelihood_decoys = _default_decoys(library, n_mismatches, 0)
+        # decoys as many and as crowded as the library (as for Hamming correction),
+        # so that they collect decoded reads as library barcodes do; reads decoded
+        # to them are false matches.  The far more numerous decoys used to choose
+        # the threshold from exact matches would each collect fewer reads, and
+        # crowd out library candidates.
+        decode_kwargs = dict(
+            decode_kwargs or {},
+            library_mismatches=n_mismatches,
+            library_decoys=likelihood_decoys,
+        )
+        custom_metadata["scallops"]["mismatch_method"] = "likelihood"
+        custom_metadata["scallops"]["library_decoys"] = (
+            f"_default_decoys(library, {n_mismatches}, 0)"
+        )
+        decoy_threshold_reads = "exact"
     df_reads = _decode_reads(
         bases_array_reads,
         barcodes=df_barcode,
         decoder=decoder,
         encoding=encoding,
         dark_base_threshold=dark_base_threshold,
+        mixture_kwargs=decode_kwargs,
     )
+    if fit_info:
+        custom_metadata["scallops"]["mixture_fit_used"] = fit_info
 
     df_reads_uncorrected = df_reads
+    if likelihood and "barcode_uncorrected" in df_reads.columns:
+        df_reads_uncorrected = df_reads.assign(
+            barcode=df_reads["barcode"].where(
+                df_reads["barcode_uncorrected"].isna(), df_reads["barcode_uncorrected"]
+            )
+        )
     # passed to both correct_mismatches and thresholds_from_decoys, so the decoy
     # estimate sees the same library matches as the reads the threshold filters
     delta_mismatches = 1
-    if n_mismatches is not None and n_mismatches > 0:
+    false_match_rate = np.nan  # of the exact matches kept, with the decoy threshold
+    if n_mismatches is not None and n_mismatches > 0 and not likelihood:
         df_reads = correct_mismatches(
             reads=df_reads,
             barcodes=df_barcode,
@@ -1276,10 +1354,15 @@ def reads_pipeline(
             )
         # decoy matches are needed, so don't filter by barcode_match
         decoy_query = [q for q in reads_to_labels_query if q != "barcode_match"]
+        # "exact": the threshold is chosen as without correction, and reads
+        # corrected to the library are kept above it as well
+        decoy_mismatches = (
+            0 if decoy_threshold_reads == "exact" else (n_mismatches or 0)
+        )
         peak_thresholds_lower_df = thresholds_from_decoys(
             df_reads_uncorrected.query(" & ".join(decoy_query))[["barcode", "peak"]],
             barcodes=df_barcode["barcode"],
-            n_mismatches=n_mismatches or 0,
+            n_mismatches=decoy_mismatches,
             delta_mismatches=delta_mismatches,
         )
         selected = select_threshold_from_decoys(
@@ -1295,6 +1378,13 @@ def reads_pipeline(
             false_match_rate_criterion
         )
         custom_metadata["scallops"]["max_false_match_rate"] = max_false_match_rate
+        if n_mismatches:
+            custom_metadata["scallops"]["decoy_threshold_reads"] = decoy_threshold_reads
+            if decoy_threshold_reads == "exact":
+                logger.info(
+                    "Choosing the peak threshold from exact library matches; the false "
+                    "match rates below are theirs, not those of corrected reads."
+                )
         peak_thresholds_lower_df.to_parquet(
             f"{output_dir}spots{file_separator}{image_key}-peak-labels.parquet",
             index=False,
@@ -1347,6 +1437,34 @@ def reads_pipeline(
         reads_to_labels_query.append(f"peak>{threshold_peaks}")
     elif isinstance(threshold_peaks, str) and threshold_peaks != "none":
         reads_to_labels_query.append(threshold_peaks)
+    if likelihood:
+        # reads decoded to the library are estimated from those decoded to its
+        # decoys, under any peak threshold; false_match_rate (decoy threshold only)
+        # covers the exact matches
+        kept_query = [q for q in reads_to_labels_query if q != "barcode_match"]
+        kept_reads = df_reads.query(" & ".join(kept_query))[
+            ["barcode", "barcode_uncorrected"]
+        ]
+        if isinstance(kept_reads, dd.DataFrame):
+            kept_reads = kept_reads.compute()
+        rates = _likelihood_false_match_rates(
+            kept_reads, likelihood_library, likelihood_decoys, false_match_rate
+        )
+        for key, value in rates.items():
+            if not (isinstance(value, float) and np.isnan(value)):  # not JSON
+                custom_metadata["scallops"][key] = value
+        if not np.isnan(rates["false_match_rate_corrected"]):
+            kept_msg = (
+                ""
+                if np.isnan(rates["false_match_rate_kept"])
+                else f"; of all library matches kept: "
+                f"{rates['false_match_rate_kept']:.2%}"
+            )
+            logger.info(
+                "Estimated false match rate of the reads decoded to the library: "
+                f"{rates['false_match_rate_corrected']:.2%} "
+                f"({rates['n_corrected']:,} reads){kept_msg}."
+            )
 
     df_labels = assign_barcodes_to_labels(
         df_reads.query(" & ".join(reads_to_labels_query))
@@ -1446,6 +1564,83 @@ def _resolve_threshold_peaks_method(
     return "quality" if decoder == "max" else "decoy"
 
 
+def _likelihood_false_match_rates(
+    reads: pd.DataFrame,
+    library: Sequence[str],
+    decoys: Sequence[str],
+    false_match_rate: float,
+) -> dict[str, Any]:
+    """False match rates of the reads kept after likelihood decoding.
+
+    The decoys added to decoding are as many and as crowded as the library, so a
+    read decoded to a library barcode is about as likely to be false as one decoded
+    to a decoy is: the false share of the reads decoded to the library is estimated
+    as the reads decoded to decoys (scaled by library over decoy barcodes) over
+    those decoded to the library.  Combined with ``false_match_rate``, the
+    estimate for exact library matches, it gives the rate of all library matches
+    kept.
+
+    :param reads: The kept reads (above the peak threshold), with ``barcode`` and
+        ``barcode_uncorrected`` (set where decoding changed the call).
+    :param library: Library barcodes decoded to.
+    :param decoys: Decoys decoded to.
+    :param false_match_rate: Estimated false match rate of the exact library
+        matches among ``reads``.
+    :return: ``n_corrected`` (reads decoded to the library), ``n_corrected_decoy``
+        (reads decoded to decoys), ``false_match_rate_corrected`` and
+        ``false_match_rate_kept`` (NaN without reads to estimate them).
+    """
+    library_set, decoy_set = set(library), set(decoys)
+    barcode = reads["barcode"].astype(str)
+    changed = reads["barcode_uncorrected"].notna()
+    n_exact = int((~changed & barcode.isin(library_set)).sum())
+    n_lib = int((changed & barcode.isin(library_set)).sum())
+    n_decoy = int((changed & barcode.isin(decoy_set)).sum())
+    false_corrected = len(library_set) / max(len(decoy_set), 1) * n_decoy
+    rate_corrected = min(false_corrected / n_lib, 1.0) if n_lib else np.nan
+    false_exact = (
+        false_match_rate * n_exact if n_exact and not np.isnan(false_match_rate) else 0
+    )
+    n_kept = n_exact + n_lib
+    rate_kept = (
+        min((false_exact + false_corrected) / n_kept, 1.0)
+        if n_kept and not (n_exact and np.isnan(false_match_rate))
+        else np.nan
+    )
+    return dict(
+        n_corrected=n_lib,
+        n_corrected_decoy=n_decoy,
+        false_match_rate_corrected=float(rate_corrected),
+        false_match_rate_kept=float(rate_kept),
+    )
+
+
+def _check_likelihood_options(decoder: str, n_mismatches: int | None) -> None:
+    """Check the options ``--mismatch-method likelihood`` needs.
+
+    :raises ValueError: Unless ``decoder`` is "mixture" and ``n_mismatches`` 1 or 2.
+    """
+    if decoder != "mixture":
+        raise ValueError("--mismatch-method likelihood needs --decoder mixture")
+    if n_mismatches not in (1, 2):
+        raise ValueError("--mismatch-method likelihood needs --mismatches 1 or 2")
+
+
+def _decodable_library(
+    barcodes: Sequence[str], labels: Sequence[str], n_cycles: int
+) -> NDArray:
+    """The unique barcodes likelihood decoding can decode reads to: ``n_cycles``
+    long and made of ``labels`` (ignoring case, as in
+    :func:`scallops.reads.decode_mixture`)."""
+    fold, to_label = _label_lookup(labels)
+    library = np.unique(np.asarray(barcodes, dtype=object).astype(str))
+    keep = [
+        len(b) == n_cycles and set(b.upper() if fold else b) <= to_label.keys()
+        for b in library
+    ]
+    return library[np.asarray(keep, dtype=bool)].astype(object)
+
+
 def _check_decoy_options(arguments: argparse.Namespace) -> None:
     """Validate the decoy options when the decoy method is used, and warn when they are
     given but it is not.
@@ -1475,9 +1670,111 @@ def _check_decoy_options(arguments: argparse.Namespace) -> None:
             f"{' and '.join(ignored)} only apply with --threshold-peaks auto "
             "--threshold-peaks-method decoy; ignored."
         )
+    reads = getattr(arguments, "decoy_threshold_reads", None)
+    if reads is not None and not (decoy_auto and getattr(arguments, "n_mismatches", 0)):
+        logger.warning(
+            "--decoy-threshold-reads only applies with --mismatches and "
+            "--threshold-peaks auto --threshold-peaks-method decoy; ignored."
+        )
+    mismatch_method = getattr(arguments, "mismatch_method", None)
+    if mismatch_method == "likelihood":
+        _check_likelihood_options(
+            arguments.decoder, getattr(arguments, "n_mismatches", None)
+        )
+        if reads == "corrected":
+            logger.warning(
+                "--mismatch-method likelihood chooses the decoy threshold from exact "
+                "matches; --decoy-threshold-reads corrected is ignored."
+            )
+    if mismatch_method is not None and not getattr(arguments, "n_mismatches", None):
+        logger.warning(
+            f"--mismatch-method {mismatch_method} only applies with --mismatches; "
+            "ignored."
+        )
     rate = arguments.max_false_match_rate
     if decoy_auto and rate is not None and not 0 < rate <= 1:
         raise ValueError(f"--max-false-match-rate must be in (0, 1], got {rate}")
+
+
+# --mixture-* option -> decode_mixture keyword
+_MIXTURE_OPTIONS = {
+    "mixture_fit_reads": "n_reads",
+    "mixture_fit_peak_quantile": "fit_peak_quantile",
+    "mixture_phasing": "phasing",
+    "mixture_base_prior": "base_prior",
+    "mixture_covariance": "covariance",
+    "mixture_use_whitelist": "use_whitelist",
+    "mixture_cycle_states": "cycle_states",
+    "mixture_restarts": "n_restarts",
+    "mixture_seed": "seed",
+    "mixture_threads": "n_threads",
+}
+
+
+def _crosstalk_method(
+    arguments: argparse.Namespace,
+) -> Literal["median", "li_and_speed", "none"]:
+    """``--crosstalk-correction-method``, defaulting to "none" for the mixture decoder
+    (whose model estimates and absorbs crosstalk itself) and "median" otherwise."""
+    method = getattr(arguments, "crosstalk_correction_method", None)
+    if method is not None:
+        if arguments.decoder == "mixture" and method != "none":
+            logger.info(
+                f"--crosstalk-correction-method {method} with --decoder mixture: the "
+                "model also estimates crosstalk on the corrected spots."
+            )
+        return cast(Literal["median", "li_and_speed", "none"], method)
+    return "none" if arguments.decoder == "mixture" else "median"
+
+
+def _mixture_kwargs(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Keywords for :func:`~scallops.reads.decode_mixture` from the ``--mixture-*``
+    options that were given, with ``fit_peak_quantile="auto"`` and
+    ``phasing="search"`` unless ``--mixture-fit-peak-quantile`` or
+    ``--mixture-phasing`` is given; empty (with a warning if options were
+    given) unless ``--decoder mixture``.
+
+    :param arguments: Parsed ``pooled-sbs reads`` arguments.
+    :raises ValueError: If a count option is not positive.
+    """
+    kwargs = {
+        key: getattr(arguments, option)
+        for option, key in _MIXTURE_OPTIONS.items()
+        if getattr(arguments, option, None) is not None
+    }
+    if arguments.decoder != "mixture":
+        if not kwargs:
+            return {}
+        given = ", ".join(
+            "--" + o.replace("_", "-")
+            for o, k in _MIXTURE_OPTIONS.items()
+            if k in kwargs
+        )
+        logger.warning(f"{given} only apply with --decoder mixture; ignored.")
+        return {}
+    if kwargs.get("cycle_states") and kwargs.get("use_whitelist") is False:
+        raise ValueError(
+            "--mixture-cycle-states needs the whitelist refit; drop "
+            "--no-mixture-use-whitelist"
+        )
+    for key in ("n_reads", "n_restarts", "n_threads"):
+        if key in kwargs and kwargs[key] < 1:
+            raise ValueError(f"{key} must be at least 1, got {kwargs[key]}")
+    # decode_mixture's defaults with barcodes, which the CLI always has; set here
+    # too so that they are recorded in the output metadata
+    for key, value in MIXTURE_BARCODE_DEFAULTS.items():
+        kwargs.setdefault(key, value)
+    kwargs.setdefault(
+        "use_whitelist",
+        inspect.signature(decode_mixture).parameters["use_whitelist"].default,
+    )
+    # per-cycle states are on by default with the whitelist refit (decode_mixture)
+    kwargs.setdefault("cycle_states", bool(kwargs["use_whitelist"]))
+    if kwargs["fit_peak_quantile"] == "none":
+        kwargs["fit_peak_quantile"] = None
+    if kwargs["phasing"] == "none":
+        kwargs["phasing"] = None
+    return kwargs
 
 
 def reads_main(arguments: argparse.Namespace):
@@ -1553,10 +1850,11 @@ def reads_main(arguments: argparse.Namespace):
 
     bases = list(arguments.bases)
     _check_decoy_options(arguments)
+    mixture_kwargs = _mixture_kwargs(arguments)
     encoding = arguments.encoding
     if encoding is not None:
         _validate_encoding(encoding, n_channels=len(bases), decoder=arguments.decoder)
-    crosstalk_correction_method = arguments.crosstalk_correction_method
+    crosstalk_correction_method = _crosstalk_method(arguments)
     force = arguments.force
     crosstalk_correction_method_args: dict[str, Any] = dict()
 
@@ -1615,8 +1913,13 @@ def reads_main(arguments: argparse.Namespace):
                 decoder=arguments.decoder,
                 encoding=encoding,
                 dark_base_threshold=arguments.dark_base_threshold,
+                mixture_kwargs=mixture_kwargs,
                 threshold_peaks_method=arguments.threshold_peaks_method,
                 max_false_match_rate=arguments.max_false_match_rate,
                 false_match_rate_criterion=arguments.false_match_rate_criterion
                 or "local",
+                decoy_threshold_reads=getattr(arguments, "decoy_threshold_reads", None)
+                or "corrected",
+                mismatch_method=getattr(arguments, "mismatch_method", None)
+                or "hamming",
             )

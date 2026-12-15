@@ -1,10 +1,12 @@
 import glob
+import json
 import os
 import shutil
 import subprocess
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from scallops import Experiment
@@ -452,6 +454,17 @@ def test_reads_nuclei_labels(tmp_path):
         assert len(out) == len(reads_max)
         assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
         assert out["barcode_match"].any()
+        if decoder == "mixture":
+            part = sorted(
+                glob.glob(os.path.join(reads_decoder, "reads", "**", "*.parquet"))
+                + glob.glob(os.path.join(reads_decoder, "reads", "*.parquet"))
+            )
+            part = [f for f in part if os.path.isfile(f)]
+            meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+            # the settings the fit used ("auto" and "search" resolved)
+            used = meta["mixture_fit_used"]
+            assert isinstance(used["fit_peak_quantile"], float)
+            assert "phasing_multiplier" in used
 
     # drop the C channel and call C as the base that fires no channel
     spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
@@ -559,6 +572,62 @@ def test_reads_nuclei_labels(tmp_path):
         assert len(out) == len(reads_max)
         assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
         assert out["barcode_match"].any()
+        if decoder == "mixture":
+            part = sorted(
+                glob.glob(os.path.join(reads_decoder, "reads", "**", "*.parquet"))
+                + glob.glob(os.path.join(reads_decoder, "reads", "*.parquet"))
+            )
+            part = [f for f in part if os.path.isfile(f)]
+            meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+            # the settings the fit used ("auto" and "search" resolved)
+            used = meta["mixture_fit_used"]
+            assert isinstance(used["fit_peak_quantile"], float)
+            assert "phasing_multiplier" in used
+
+    # likelihood decoding with a decoy threshold records the false match rates of
+    # the decoded reads and of all library matches kept, not only exact matches
+    reads_likelihood = str(tmp_path / "reads-likelihood")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_likelihood,
+            "--threshold-peaks",
+            "auto",
+            "--threshold-peaks-method",
+            "decoy",
+            "--decoder",
+            "mixture",
+            "--mismatches",
+            "1",
+            "--mismatch-method",
+            "likelihood",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    part = sorted(
+        glob.glob(os.path.join(reads_likelihood, "reads", "**", "*.parquet"))
+        + glob.glob(os.path.join(reads_likelihood, "reads", "*.parquet"))
+    )
+    part = [f for f in part if os.path.isfile(f)]
+    meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+    assert meta["mismatch_method"] == "likelihood"
+    assert meta["n_corrected"] >= 0 and meta["n_corrected_decoy"] >= 0
+    if meta["n_corrected"]:
+        assert 0 <= meta["false_match_rate_corrected"] <= 1
+    if "false_match_rate_kept" in meta:
+        assert 0 <= meta["false_match_rate_kept"] <= 1
 
     # drop the C channel and call C as the base that fires no channel
     spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")

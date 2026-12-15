@@ -854,9 +854,10 @@ def thresholds_from_decoys(
         :func:`~scallops.reads.decode_mixture`, whose quality scores separate false
         matches better than peak among reads with signal, though they cannot remove
         spots without signal, which it calls as the dark base with high quality.
-        The score must not depend on the library (for example, quality scores from
-        ``decode_mixture(..., use_whitelist=True)``), or library and decoy matches are
-        not comparable. All mentions of peak below refer to this column.
+        The score must not depend on the library, or library and decoy matches are
+        not comparable: quality scores from ``decode_mixture`` given ``barcodes`` do
+        by default (its whitelist refit), so pass ``use_whitelist=False`` to
+        threshold them. All mentions of peak below refer to this column.
     :param filter_column: A second score to threshold, for a grid of thresholds on
         both. For each cut on it (all reads, then its `filter_quantiles`), the reads
         with a score above the cut get their own thresholds on `column`, as if they
@@ -918,8 +919,11 @@ def thresholds_from_decoys(
             selected = select_threshold_from_decoys(thresholds)
             threshold = None if selected is None else selected["threshold"]
 
-            # decode_mixture: a grid of peak cuts and Q_min thresholds
-            reads = decode_mixture(spots, barcodes=barcodes, dark_bases=["G"])
+            # decode_mixture: a grid of peak cuts and Q_min thresholds; without the
+            # whitelist refit, so that Q_min does not depend on the library
+            reads = decode_mixture(
+                spots, barcodes=barcodes, dark_bases=["G"], use_whitelist=False
+            )
             grid = thresholds_from_decoys(
                 reads.query("label > 0"),
                 barcodes["barcode"],

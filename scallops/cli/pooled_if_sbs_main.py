@@ -1,4 +1,5 @@
 import argparse
+import math
 
 from scallops.cli.args import (
     add_command,
@@ -98,7 +99,7 @@ def _create_merge_parser(subparsers, default_help):
     subset_arg(parser)
     parser.add_argument(
         "--barcode-col",
-        help="`Barcode` column in barcodes CSV",
+        help="Name of the barcode column in `--barcodes`.",
         default="barcode",
     )
     force_arg(parser)
@@ -131,6 +132,42 @@ def _encoding_entry(value: str) -> tuple[str, tuple[int, ...]]:
     return base, tuple(int(b) for b in bits)
 
 
+def _mixture_fit_peak_quantile(value: str) -> float | str:
+    """Parse ``--mixture-fit-peak-quantile``: a quantile in [0, 1), ``auto`` or
+    ``none`` (kept as the string, so it differs from the option being unset)."""
+    v = value.strip().lower()
+    if v in ("auto", "none"):
+        return v
+    try:
+        q = float(v)
+    except ValueError:
+        q = -1.0
+    if not 0 <= q < 1:
+        raise argparse.ArgumentTypeError(
+            f"must be a quantile in [0, 1), 'auto' or 'none', got {value!r}"
+        )
+    return q
+
+
+def _mixture_phasing(value: str) -> tuple[float, float] | str | None:
+    """Parse ``--mixture-phasing``: ``auto``, ``search``, ``none`` (kept as the
+    string, so it differs from the option being unset) or ``P,Q``."""
+    v = value.strip().lower()
+    if v in ("auto", "search", "none"):
+        return v
+    try:
+        p, q = (float(x) for x in v.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"must be 'auto', 'search', 'none' or P,Q (e.g. 0.05,0.02), got {value!r}"
+        ) from None
+    if not (math.isfinite(p) and math.isfinite(q)) or p < 0 or q < 0 or p + q >= 0.5:
+        raise argparse.ArgumentTypeError(
+            f"P and Q must be finite, non-negative and P + Q below 0.5, got {value!r}"
+        )
+    return p, q
+
+
 def _create_reads_parser(subparsers, default_help):
     """Creates the parser for the reads command.
 
@@ -142,21 +179,23 @@ def _create_reads_parser(subparsers, default_help):
         "reads",
         default_help,
         help="In-situ read calling",
-        description="Run pooled in-situ sequencing read calling. "
-        "Outputs reads, barcodes to labels assignments, crosstalk matrix, and table with corrected and uncorrected base intensities. ",
+        description="Run pooled in-situ sequencing read calling. Outputs reads, "
+        "barcode-to-label assignments, the crosstalk matrix (when crosstalk "
+        "correction runs), and, with `--save-bases`, per-spot base intensities before "
+        "and after crosstalk correction.",
     )
     required = parser.add_argument_group("required arguments")
     required.add_argument(
         "--spots",
         required=True,
         dest="spots",
-        help="Zarr output from `scallops pooled-sbs spot-detect`",
+        help="Zarr output from `scallops pooled-sbs spot-detect`.",
     )
     labels_arg(required)
 
     required.add_argument(
         "--label-name",
-        help="Name of labels to use. For example `nuclei` or `cell`",
+        help="Name of labels to use. For example `nuclei` or `cell`.",
         required=True,
     )
     barcodes_arg(required)
@@ -166,9 +205,13 @@ def _create_reads_parser(subparsers, default_help):
         "--decoder",
         default="max",
         choices=["max", "mixture", "polar", "se"],
-        help="Base calling method: `max` assigns the brightest channel, `mixture` "
-        "fits a mixture model, `polar` uses polar-coordinate classification, and `se` uses "
-        "the signed-encoding decoder.",
+        help="Base calling method: `max` calls the brightest channel in each cycle; "
+        "`mixture` fits a statistical model of each base's channel intensities to the "
+        "spots and calls the most probable base; `polar` (2 channels only) calls "
+        "bases by the angle of the two channel intensities; `se` calls bases by "
+        "projecting intensities onto each base's channel pattern. `mixture`, `polar` "
+        "and `se` cap quality scores (Q) at 60 and default to "
+        "`--threshold-peaks-method decoy`.",
     )
     parser.add_argument(
         "--encoding",
@@ -186,37 +229,124 @@ def _create_reads_parser(subparsers, default_help):
         "--dark-base-threshold",
         type=float,
         default=0.2,
-        help="For `--decoder max` only: call the base that fires no channel in a cycle "
+        help="For `--decoder max` with an `--encoding` that has a base firing no "
+        "channel (otherwise ignored): call that base in a cycle "
         "when every channel is below this fraction of the spot's maximum intensity "
         "across all cycles.",
+    )
+    mixture = parser.add_argument_group(
+        "mixture decoder",
+        "Fit settings for `--decoder mixture` (see `scallops.reads.decode_mixture`). "
+        "Each option's default is given in its help; the options are ignored, with a "
+        "warning, for other decoders.",
+    )
+    mixture.add_argument(
+        "--mixture-fit-reads",
+        type=int,
+        help="Number of reads sampled to fit the model (default 500000). Fitting time "
+        "grows about linearly with it.",
+    )
+    mixture.add_argument(
+        "--mixture-fit-peak-quantile",
+        type=_mixture_fit_peak_quantile,
+        help="Fit only on reads whose peak is at or above this quantile, `none` to "
+        "fit on all reads, or `auto` (default) to fit a quick model at each quantile "
+        "from 0 to 0.99, score it by its library matches minus decoy matches, and use "
+        "the highest quantile within one standard error of the best score (a few "
+        "minutes on a dense well). The best quantile differs between wells, and fits "
+        "at some quantiles can collapse; `auto` avoids those and refits if the final "
+        "fit collapses.",
+    )
+    mixture.add_argument(
+        "--mixture-phasing",
+        type=_mixture_phasing,
+        help="Carryover between neighboring cycles to correct: `search` (default) to "
+        "estimate it and scale the estimate by the multiplier (0.75 to 2) whose quick "
+        "fit maps the most reads beyond decoys, keeping 1 unless another is clearly "
+        "better (1.25x on PerturbView wells, 1x where carryover is small), `auto` to "
+        "use the estimate as is, `P,Q` for known phasing and pre-phasing fractions "
+        "(e.g. `0.05,0.02`; non-negative, with P + Q below 0.5), "
+        "or `none`. Correcting carryover makes fitting take about three times as "
+        "long.",
+    )
+    mixture.add_argument(
+        "--mixture-base-prior",
+        choices=["learned", "library"],
+        help="Per-cycle base frequencies used in fitting and calling: `learned` "
+        "(default) estimates them; `library` holds them at each cycle's base "
+        "composition in the barcode library, which keeps a fit that converges to a "
+        "wrong solution from learning it (on a PerturbView well such a fit called "
+        "3,179 instead of 100,676 correct cells), but assumes barcodes are about "
+        "equally common.",
+    )
+    mixture.add_argument(
+        "--mixture-covariance",
+        choices=["full", "diag"],
+        help="`full` (default) models each base's channels jointly; `diag` treats "
+        "channels as independent given the base.",
+    )
+    mixture.add_argument(
+        "--mixture-use-whitelist",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Refit the model on fit reads whose calls match the barcode library, "
+        "holding those calls fixed (default: on; `--no-mixture-use-whitelist` to fit "
+        "without the library). On a PerturbView screen it added 0.6 "
+        "to 27%% more correct cells, and refitting on half the library raised "
+        "matches to the other half as much as to its own, so the decoy-based "
+        "estimates stay fair.",
+    )
+    mixture.add_argument(
+        "--mixture-cycle-states",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="With the whitelist refit, refit the base states of each cycle on "
+        "its own on the library-matched fit reads, and call each cycle with its own "
+        "states (default: on with the whitelist refit; `--no-mixture-cycle-states` "
+        "to share the states across cycles). On four PerturbView wells it called "
+        "0.2 to 3.9%% more correct cells.",
+    )
+    mixture.add_argument(
+        "--mixture-restarts",
+        type=int,
+        help="Number of starting points for the initial fit, in which each channel's "
+        "background level is shared by all bases (default 4, at least 1); the best "
+        "is refined.",
+    )
+    mixture.add_argument(
+        "--mixture-seed",
+        type=int,
+        help="Random seed for sampling fit reads and jitter (default 0).",
+    )
+    mixture.add_argument(
+        "--mixture-threads",
+        type=int,
+        help="Threads for the model fit (default: the CPU count, or "
+        "`SCALLOPS_EM_THREADS`). Results do not depend on it.",
     )
     parser.add_argument(
         "--read-quality-filter",
         type=float,
-        help="Filter reads before assigning reads to labels",
-    )
-
-    parser.add_argument(
-        "--min-area",
-        type=float,
-        help="Filter labels with area < `min-area`",
-    )
-    parser.add_argument(
-        "--max-area",
-        type=float,
-        help="Filter labels with area > `max-area`",
+        help="Assign to labels only reads with mean base quality `Q_mean` at or above "
+        "this value (Phred scale; capped at 60 for the mixture, polar and se "
+        "decoders). Also applies to the reads used by `--threshold-peaks auto`. The "
+        "reads table is not filtered.",
     )
 
     parser.add_argument(
         "--mismatches",
         dest="n_mismatches",
         type=int,
-        help="Correct reads <= `mismatches` from closest match in `barcodes`",
+        help="Correct reads within this many mismatches of a barcode in `--barcodes` "
+        "(default: no correction). With `--mismatch-method hamming` (default), a read "
+        "is corrected only if exactly one barcode is closest. See also "
+        "`--mismatch-method` and `--decoy-threshold-reads`.",
     )
     parser.add_argument(
         "--expand-labels-distance",
         type=int,
-        help="Expand labels by `expand-labels-distance` when matching reads to labels.",
+        help="Grow labels by this many pixels, without overlapping, before assigning "
+        "reads to labels (loads the label image into memory).",
     )
 
     parser.add_argument(
@@ -224,8 +354,10 @@ def _create_reads_parser(subparsers, default_help):
         default="auto",
         dest="threshold_peaks",
         type=str,
-        help="Filter reads before assigning reads to labels. Use `auto` to automatically"
-        " determine threshold.",
+        help="Peak threshold for reads assigned to labels (the reads table is not "
+        "filtered): a number keeps reads with `peak` above it, `auto` chooses it by "
+        "`--threshold-peaks-method`, `none` turns the filter off, and any other value "
+        "is a pandas query on the reads (e.g. `peak > 100`).",
     )
 
     parser.add_argument(
@@ -243,11 +375,13 @@ def _create_reads_parser(subparsers, default_help):
         "--false-match-rate-criterion",
         default=None,
         choices=["local", "overall"],
-        help="For `--threshold-peaks-method decoy`: `local` takes the lowest threshold "
-        "where the reads just above it have an estimated false match rate of at most "
-        "`--max-false-match-rate`, so a pile of low-peak spots with mostly false "
-        "matches is cut. `overall` takes the lowest threshold where all kept matches "
-        "together reach it. Default: `local`.",
+        help="For `--threshold-peaks-method decoy`: `local` (default) takes the "
+        "lowest threshold where both the reads just above it and all kept matches "
+        "have an estimated false match rate of at most `--max-false-match-rate`, so "
+        "a pile of low-peak spots with mostly false matches is cut. `overall` takes "
+        "the lowest threshold where all kept matches together have an estimated false "
+        "match rate (upper confidence bound) of at most `--max-false-match-rate`. If "
+        "no threshold qualifies, reads are not filtered by peak.",
     )
     parser.add_argument(
         "--max-false-match-rate",
@@ -258,17 +392,59 @@ def _create_reads_parser(subparsers, default_help):
         "(default 0.05) or of all kept matches for `overall` (default 0.01).",
     )
     parser.add_argument(
+        "--decoy-threshold-reads",
+        default=None,
+        choices=["corrected", "exact"],
+        help="With `--mismatches` and `--threshold-peaks-method decoy`: choose the "
+        "threshold from the reads after mismatch correction (`corrected`, default) or "
+        "from exact library matches only, as without correction, then keep corrected "
+        "reads above it too (`exact`). Low-peak corrected reads are mostly false, so "
+        "`corrected` can raise the threshold far enough to drop most exact reads (on "
+        "PerturbView wells, the peak threshold rose from about 45 to 130-720); `exact` "
+        "keeps them, at a higher share of false calls among the corrected reads. On "
+        "four PerturbView wells with the mixture decoder, `exact` called 5-15%% more "
+        "correct cells than no correction, with higher correlations to NGS guide "
+        "counts. With `--mismatch-method likelihood`, `exact` is always used.",
+    )
+    parser.add_argument(
+        "--mismatch-method",
+        default=None,
+        choices=["hamming", "likelihood"],
+        help="With `--mismatches`: correct calls to the closest library barcode "
+        "(`hamming`, default), or, with `--decoder mixture` and `--mismatches 1` or "
+        "`2`, decode them against the "
+        "library and decoys within `--mismatches` by the posteriors of their bases "
+        "(`likelihood`): the best candidate replaces the call if it costs at most 6 "
+        "log-likelihood units and beats the next candidate by at least 2. The decoy "
+        "threshold is then always chosen from exact matches, as with "
+        "`--decoy-threshold-reads exact`; the metadata also records the estimated "
+        "false match rates of the decoded reads (`false_match_rate_corrected`) and of "
+        "all library matches kept (`false_match_rate_kept`). On four PerturbView wells with "
+        "`--mismatches 2`, it called as many or more correct cells as `hamming` with "
+        "`--mismatches 1` (up to 10%% more), with fewer false calls on the noisier "
+        "wells and higher correlations to NGS guide counts.",
+    )
+    parser.add_argument(
         "--threshold-peaks-crosstalk",
         type=str,
         default="auto",
-        help="Threshold for `peaks` for identifying sequencing reads used in "
-        "crosstalk correction. Use `auto` to automatically determine threshold.",
+        help="Spots in labels used to estimate the crosstalk matrix: a number keeps "
+        "spots with `peak` above it; `auto` chooses the threshold that best separates "
+        "spots with high quality scores (Q_mean >= 60) under the max decoder, from a "
+        "sample of `--crosstalk-nreads` spots; `none` uses all spots; any other value "
+        "is a pandas query (e.g. `peak > 100`). Ignored when "
+        "`--crosstalk-correction-method` is `none`.",
     )
 
     parser.add_argument(
         "--crosstalk-correction-method",
-        default="median",
-        help="Method to correct channel crosstalk",
+        default=None,
+        help="Method to estimate and remove channel crosstalk (bleed-through of one "
+        "channel's dye into others): `median` estimates it from the median intensities "
+        "of spots called as each base, `li_and_speed` by the method of Li and Speed "
+        "(1999), and `none` turns correction off. Default: `median`, or `none` with "
+        "`--decoder mixture`, whose model estimates and absorbs crosstalk itself. "
+        "Encodings with bases that fire several channels always use `none`.",
         choices=["li_and_speed", "median", "none"],
     )
     parser.add_argument(
@@ -278,8 +454,10 @@ def _create_reads_parser(subparsers, default_help):
     )
     parser.add_argument(
         "--crosstalk-nreads",
-        help="Number of reads to sample to compute crosstalk correction using"
-        " `auto` crosstalk threshold. Use -1 to include all reads.",
+        help="With `--threshold-peaks-crosstalk auto`: number of randomly sampled "
+        "spots used to choose the crosstalk peak threshold. The crosstalk matrix "
+        "itself uses all spots above the threshold. Use -1 (or 0) to sample all "
+        "spots.",
         default=500000,
         type=int,
     )
@@ -291,7 +469,9 @@ def _create_reads_parser(subparsers, default_help):
         "read called AAAAAA has 1 unique base and ACAACA has 2. Use 2 to ignore reads "
         "with the same base in every cycle, which are often autofluorescence, debris, "
         "or other false-positive spots. Use 1 to include all reads. Only affects "
-        "crosstalk estimation; all reads are still base called and assigned to labels.",
+        "crosstalk estimation, for which bases are called as the brightest channel; "
+        "all reads are still base called and assigned to labels. Ignored when "
+        "`--crosstalk-correction-method` is `none`.",
         default=1,
         type=int,
     )
@@ -316,16 +496,19 @@ def _create_reads_parser(subparsers, default_help):
         "--bases",
         dest="bases",
         default="GTAC",
-        help="ISS bases",
+        help="One base letter per image channel, in channel order. With "
+        "`--encoding`, it must still have one letter per channel but only names the "
+        "channels.",
     )
     parser.add_argument(
         "--barcode-col",
-        help="`Barcode` column in barcodes CSV",
+        help="Name of the barcode column in `--barcodes`.",
         default="barcode",
     )
     parser.add_argument(
         "--save-bases",
-        help="Save individual base intensities",
+        help="Also write per-spot intensities for each cycle and channel (`bases/`), "
+        "before and, if crosstalk correction runs, after correction.",
         action="store_true",
     )
 
