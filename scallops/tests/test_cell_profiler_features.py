@@ -565,6 +565,136 @@ def test_haralick_features(experiment_c_A1_102_cells, experiment_c_A1_102_pheno)
         )
 
 
+def _cp_column(module: str, key: str, channels: tuple[str, ...]) -> str:
+    """Column name label_features gives cp_measure's `key`, written out here (not
+    taken from cp_measure_wrapper) so that renaming bugs fail the test."""
+    tokens = key.split("_")
+    if module == "sizeshape":
+        return f"AreaShape_{key}"
+    if module in ("intensity", "granularity"):
+        return f"{key}_{channels[0]}"
+    if module == "intensitydistribution":
+        # RadialDistribution_FracAtD_1of4, RadialDistribution_ZernikePhase_2_0
+        return "_".join(tokens[:2] + [channels[0]] + tokens[2:])
+    if module == "haralick":
+        # AngularSecondMoment_3_00_256
+        return "_".join(["Texture", tokens[0], channels[0]] + tokens[1:])
+    # colocalization: _1 is the first channel relative to the second, _2 the reverse
+    c1, c2 = channels
+    if key.endswith("_1"):
+        return f"{key[:-2]}_{c1}_{c2}"
+    if key.endswith("_2"):
+        return f"{key[:-2]}_{c2}_{c1}"
+    return f"{key}_{c1}_{c2}"
+
+
+@pytest.mark.features
+def test_cp_measure_features_match_cp_measure(
+    experiment_c_A1_102_cells, experiment_c_A1_102_pheno
+):
+    """Every cp_measure feature label_features computes per block (with
+    cp_measure's numba backend, through cp_measure_wrapper) has exactly the
+    columns, and up to rounding the values, of cp_measure's NumPy backend run
+    directly on the whole image. Neighbors are tested separately."""
+    import cp_measure.core.measurecolocalization as cp_coloc
+    from cp_measure.core.measureobjectintensity import get_intensity
+    from cp_measure.core.measureobjectintensitydistribution import (
+        get_radial_distribution,
+        get_radial_zernikes,
+    )
+    from cp_measure.core.measureobjectsizeshape import (
+        get_feret,
+        get_sizeshape,
+        get_zernike,
+    )
+    from cp_measure.core.measuretexture import get_texture
+    from skimage.util import img_as_float
+
+    label_image = experiment_c_A1_102_cells.squeeze().data
+    intensity_image = (
+        experiment_c_A1_102_pheno.isel(t=0, z=0).transpose(*("y", "x", "c")).data
+    )
+    assert intensity_image.dtype == np.uint16  # Costes' scale_max below
+    label_image_dask = da.from_array(label_image, chunks=(200, 200))
+    objects_df = find_objects(label_image_dask).compute().sort_index()
+    df = (
+        label_features(
+            objects_df=objects_df,
+            label_image=label_image_dask,
+            features=[
+                "intensity_0,1",
+                "granularity_0,1",
+                "intensitydistribution_0,1",
+                "intensitydistributionzernike_0,1",
+                "haralick_0,1",
+                "colocalization_0_1",
+                "sizeshape",
+            ],
+            intensity_image=da.from_array(intensity_image, chunks=(200, 200, -1)),
+            channel_names={0: "c0", 1: "c1"},
+        )
+        .compute()
+        .sort_index()
+    )
+
+    dense = relabel_sequential(label_image)
+    images = img_as_float(intensity_image)
+    expected = {}
+
+    def add(module, results, channels):
+        for key, value in results.items():
+            expected[_cp_column(module, key, channels)] = value
+
+    for c, name in enumerate(("c0", "c1")):
+        image = images[..., c]
+        add("intensity", get_intensity(dense, image), (name,))
+        add("granularity", get_granularity(dense, image), (name,))
+        add("intensitydistribution", get_radial_distribution(dense, image), (name,))
+        add("intensitydistribution", get_radial_zernikes(dense, image), (name,))
+        add("haralick", get_texture(dense, image), (name,))
+    image1, image2 = images[..., 0], images[..., 1]
+    add(
+        "colocalization",
+        cp_coloc.get_correlation_costes(image1, image2, dense, scale_max=65535),
+        ("c0", "c1"),
+    )
+    for func in (
+        cp_coloc.get_correlation_manders_fold,
+        cp_coloc.get_correlation_overlap,
+        cp_coloc.get_correlation_pearson,
+        cp_coloc.get_correlation_rwc,
+    ):
+        add("colocalization", func(image1, image2, dense), ("c0", "c1"))
+    for func in (get_sizeshape, get_zernike, get_feret):
+        add("sizeshape", func(dense, None), ())
+
+    # sizeshape leaves these to find_objects
+    in_objects_df = [
+        f"AreaShape_{key}"
+        for key in (
+            "Area",
+            "Center_X",
+            "Center_Y",
+            "BoundingBoxMinimum_X",
+            "BoundingBoxMaximum_X",
+            "BoundingBoxMinimum_Y",
+            "BoundingBoxMaximum_Y",
+        )
+    ]
+    assert set(df.columns) == set(expected) - set(in_objects_df)
+    assert set(objects_df.columns) == set(in_objects_df)
+    np.testing.assert_array_equal(df.index.values, objects_df.index.values)
+
+    # (rtol, atol): about 10x the largest differences seen, which come from
+    # summation order (per-object crops, numba versus NumPy)
+    for key, want in expected.items():
+        got = (objects_df if key in in_objects_df else df)[key].to_numpy()
+        want = np.asarray(want)
+        np.testing.assert_allclose(
+            got, want, rtol=1e-9, atol=1e-11, equal_nan=True, err_msg=key
+        )
+
+
 @pytest.mark.features
 def test_features_dask(experiment_c_A1_102_cells, experiment_c_A1_102_pheno):
     label_image = experiment_c_A1_102_cells.squeeze().data
