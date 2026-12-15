@@ -446,11 +446,18 @@ def test_intensity_matches_whole_image():
         da.from_array(intensity_image, chunks=(20, 20, 1)),
         ["intensity_0"],
     ).compute()
-    expected = get_intensity(label_image, intensity_image[..., 0])
+    # cp_measure's NumPy backend computes float32 pixels in float32 (relative
+    # differences up to ~1e-6); the numba backend label_features uses computes in
+    # float64, so compare with the same pixels as float64
+    expected = get_intensity(label_image, intensity_image[..., 0].astype(np.float64))
     assert df[[c for c in df.columns if "Edge" in c]].to_numpy().all()
     for key, value in expected.items():
         np.testing.assert_allclose(
-            df.loc[[1, 2], f"{key}_Channel0"].values, value, rtol=1e-5, err_msg=key
+            df.loc[[1, 2], f"{key}_Channel0"].values,
+            value,
+            rtol=1e-13,
+            atol=0,
+            err_msg=key,
         )
 
 
