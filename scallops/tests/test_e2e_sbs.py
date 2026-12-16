@@ -623,6 +623,9 @@ def test_reads_nuclei_labels(tmp_path):
     part = [f for f in part if os.path.isfile(f)]
     meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
     assert meta["mismatch_method"] == "likelihood"
+    assert meta["library_decoys"] == "_default_decoys(library, 1, 0)"
+    assert meta["hotspot_factor"] == 10
+    assert meta["n_exact"] >= 0
     assert meta["n_corrected"] >= 0 and meta["n_corrected_decoy"] >= 0
     if meta["n_corrected"]:
         assert 0 <= meta["false_match_rate_corrected"] <= 1

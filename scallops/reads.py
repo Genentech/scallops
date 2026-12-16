@@ -3261,12 +3261,91 @@ def _decode_mixture_chunk(
     return df
 
 
+_MAX_MASKED_SETS = 4096  # most position sets for a masked-key index
+
+
+def _masked_key_index(codes: NDArray, base: int, n_mismatches: int) -> dict | None:
+    """Exact index of equal-length barcodes for lookups within ``n_mismatches``.
+
+    Two barcodes are at most ``n_mismatches`` apart exactly when they agree with
+    some set of ``n_mismatches`` positions masked, so lookups are one sorted search
+    per set of positions instead of a nearest-neighbor search or a string key per
+    set.  Barcodes are packed into integer keys with the masked positions zeroed.
+
+    :param codes: ``(barcode, position)`` integer codes, each ``0 <= code < base``.
+    :return: The index for :func:`_masked_pairs` and :func:`_masked_any`, or None
+        if the keys would not fit in 64 bits or there are more than
+        :data:`_MAX_MASKED_SETS` sets of positions.
+    """
+    length = codes.shape[1]
+    positions = list(itertools.combinations(range(length), min(n_mismatches, length)))
+    if base**length >= 2**62 or len(positions) > _MAX_MASKED_SETS:
+        return None
+    powers = base ** np.arange(length - 1, -1, -1, dtype=np.int64)
+    sets = []
+    for key in _masked_keys(codes, powers, positions):
+        order = np.argsort(key, kind="stable")
+        sets.append((key[order], order))
+    return dict(powers=powers, positions=positions, sets=sets, n=len(codes))
+
+
+def _masked_keys(
+    codes: NDArray, powers: NDArray, positions: list[tuple[int, ...]]
+) -> Iterator[NDArray]:
+    """Integer keys of ``codes`` with each set of ``positions`` zeroed, in turn."""
+    contrib = codes.astype(np.int64) * powers
+    full = contrib.sum(axis=1)
+    for pos in positions:
+        yield full - contrib[:, list(pos)].sum(axis=1)
+
+
+def _masked_pairs(index: dict, codes: NDArray) -> tuple[NDArray, NDArray]:
+    """Pairs ``(query, indexed)`` of the rows of ``codes`` and the barcodes of
+    ``index`` (:func:`_masked_key_index`) within its number of mismatches, each pair
+    once, sorted by query and then by indexed barcode."""
+    queries, found = [], []
+    keys = _masked_keys(codes, index["powers"], index["positions"])
+    for key, (sorted_key, order) in zip(keys, index["sets"]):
+        lo = np.searchsorted(sorted_key, key, "left")
+        count = np.searchsorted(sorted_key, key, "right") - lo
+        hit = np.flatnonzero(count)
+        count = count[hit]
+        queries.append(np.repeat(hit, count))
+        found.append(order[_ranges(lo[hit], count)])
+    if not queries:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    pair = np.unique(np.concatenate(queries) * index["n"] + np.concatenate(found))
+    return pair // index["n"], pair % index["n"]
+
+
+def _masked_any(index: dict, codes: NDArray) -> NDArray:
+    """Whether each row of ``codes`` is within the number of mismatches of
+    ``index`` (:func:`_masked_key_index`) of some indexed barcode."""
+    within = np.zeros(len(codes), dtype=bool)
+    keys = _masked_keys(codes, index["powers"], index["positions"])
+    for key, (sorted_key, _) in zip(keys, index["sets"]):
+        at = np.minimum(np.searchsorted(sorted_key, key), len(sorted_key) - 1)
+        within |= sorted_key[at] == key
+    return within
+
+
+def _ranges(start: NDArray, count: NDArray) -> NDArray:
+    """``concatenate([arange(s, s + c) for s, c in zip(start, count)])``."""
+    total = int(count.sum())
+    if total == 0:
+        return np.zeros(0, np.int64)
+    offsets = np.arange(total) - np.repeat(np.cumsum(count) - count, count)
+    return np.repeat(start, count) + offsets
+
+
 def _library_index(
     barcodes: Sequence[str], labels: Sequence[str], n_cycles: int, n_mismatches: int
 ) -> dict:
     """Candidate lookup for :func:`_library_decode`: the barcodes as long as
-    ``n_cycles`` (made of ``labels``), their base indices, and, for each set of
-    ``n_mismatches`` positions, the barcodes keyed by the bases left.
+    ``n_cycles`` (made of ``labels``), their base indices, and an index of them
+    within ``n_mismatches`` (:func:`_masked_key_index`, or, for labels longer than
+    one character or keys that do not fit in 64 bits, the barcodes keyed by the
+    bases left for each set of ``n_mismatches`` positions).
 
     Bases are matched to ``labels`` ignoring case (unless two labels differ only
     in case), and barcodes are kept as given, so decoded barcodes still match the
@@ -3304,12 +3383,28 @@ def _library_index(
         [[labels.index(ch) for ch in b] for b in norm], dtype=np.int64
     ).reshape(len(norm), n_cycles)
     positions = list(combinations(range(n_cycles), n_mismatches))
-    index: dict = {}
-    for j, b in enumerate(norm):
-        for pos in positions:
-            key = (pos, "".join(ch for i, ch in enumerate(b) if i not in pos))
-            index.setdefault(key, []).append(j)
-    return dict(seqs=seqs, norm=norm_arr, idx=idx, index=index, positions=positions)
+    # integer keys need one character per label (calls are then read per character)
+    key_index = (
+        _masked_key_index(idx, len(labels), n_mismatches)
+        if all(len(lab) == 1 for lab in labels)
+        else None
+    )
+    index: dict | None = None
+    if key_index is None:
+        index = {}
+        for j, b in enumerate(norm):
+            for pos in positions:
+                key = (pos, "".join(ch for i, ch in enumerate(b) if i not in pos))
+                index.setdefault(key, []).append(j)
+    return dict(
+        seqs=seqs,
+        norm=norm_arr,
+        idx=idx,
+        index=index,
+        keys=key_index,
+        labels=labels,
+        positions=positions,
+    )
 
 
 def _library_decode(
@@ -3329,16 +3424,27 @@ def _library_decode(
     lp = np.log(np.clip(post, 1e-30, None))
     ll_call = lp.max(axis=-1).sum(axis=-1)
     uniq, inv = np.unique(calls, return_inverse=True)
-    cands = []
-    for u in uniq:
-        found: set = set()
-        for pos in lib["positions"]:
-            key = (pos, "".join(ch for i, ch in enumerate(u) if i not in pos))
-            found.update(lib["index"].get(key, ()))
-        cands.append(np.fromiter(found, dtype=np.int64, count=len(found)))
-    n_c = np.array([len(c) for c in cands], dtype=np.int64)[inv]
-    r = np.repeat(np.arange(n), n_c)
-    c = np.concatenate([cands[i] for i in inv]) if n else np.zeros(0, np.int64)
+    inv = inv.reshape(-1)
+    codes = _call_codes(uniq, lib["labels"], T) if lib.get("keys") else None
+    if codes is not None:
+        # each unique call's candidates, in order of library index
+        q, found = _masked_pairs(lib["keys"], codes)
+        count = np.bincount(q, minlength=len(uniq))
+        start = np.cumsum(count) - count
+        n_c = count[inv]
+        r = np.repeat(np.arange(n), n_c)
+        c = found[_ranges(start[inv], n_c)]
+    else:
+        cands = []
+        for u in uniq:
+            found_set: set = set()
+            for pos in lib["positions"]:
+                key = (pos, "".join(ch for i, ch in enumerate(u) if i not in pos))
+                found_set.update(lib["index"].get(key, ()))
+            cands.append(np.fromiter(sorted(found_set), dtype=np.int64))
+        n_c = np.array([len(c) for c in cands], dtype=np.int64)[inv]
+        r = np.repeat(np.arange(n), n_c)
+        c = np.concatenate([cands[i] for i in inv]) if n else np.zeros(0, np.int64)
     ll = lp[r[:, None], np.arange(T)[None, :], lib["idx"][c]].sum(axis=-1)
     best_ll = np.full(n, -np.inf)
     second_ll = np.full(n, -np.inf)
@@ -3367,10 +3473,32 @@ def _library_decode(
     barcode = np.where(accept, best_seq, calls).astype(object)
     mism = np.zeros(n, dtype=np.int64)
     changed = np.flatnonzero(accept & ~exact)
-    mism[changed] = [
-        sum(a != b for a, b in zip(best_norm[i], calls[i])) for i in changed
-    ]
+    if codes is not None:
+        mism[changed] = (lib["idx"][best[changed]] != codes[inv[changed]]).sum(axis=1)
+    else:
+        mism[changed] = [
+            sum(a != b for a, b in zip(best_norm[i], calls[i])) for i in changed
+        ]
     return barcode, mism, cost, margin
+
+
+def _call_codes(calls: NDArray, labels: Sequence[str], n_cycles: int) -> NDArray | None:
+    """``(call, t)`` label indices of calls made of single-character ``labels``, or
+    None if a call has another length or character."""
+    calls = np.asarray(calls, dtype=str)
+    if len(calls) == 0:
+        return np.zeros((0, n_cycles), np.int64)
+    if (
+        calls.dtype.itemsize != 4 * n_cycles
+        or (np.char.str_len(calls) != n_cycles).any()
+    ):
+        return None
+    points = np.ascontiguousarray(calls).view(np.uint32).reshape(len(calls), n_cycles)
+    ords = np.array([ord(lab) for lab in labels])
+    lut = np.full(max(int(ords.max()), int(points.max())) + 1, -1, np.int64)
+    lut[ords] = np.arange(len(labels))
+    codes = lut[points]
+    return None if (codes < 0).any() else codes
 
 
 def _decode_no_reads_chunk(
@@ -5866,6 +5994,17 @@ def _barcode_alphabet(*barcode_sets: Sequence[str] | NDArray) -> list[str]:
     return sorted(set().union(*({c for b in bs for c in b} for bs in barcode_sets)))
 
 
+def _complexity(codes: NDArray) -> tuple[NDArray, NDArray]:
+    """Longest run of one letter, and the count of the most common letter, per row."""
+    run = np.ones(len(codes), np.int64)
+    current = np.ones(len(codes), np.int64)
+    for j in range(1, codes.shape[1]):
+        current = np.where(codes[:, j] == codes[:, j - 1], current + 1, 1)
+        run = np.maximum(run, current)
+    top = np.max([(codes == a).sum(1) for a in np.unique(codes)], axis=0)
+    return run, top
+
+
 def make_decoy_barcodes(
     barcodes: Sequence[str],
     n: int | None = None,
@@ -5873,6 +6012,7 @@ def make_decoy_barcodes(
     max_rounds: int = 100,
     match_density: bool = True,
     seed: int = 0,
+    match_complexity: bool = True,
 ) -> NDArray:
     """Decoy barcodes for estimating how often spots match the whitelist by chance.
 
@@ -5883,8 +6023,9 @@ def make_decoy_barcodes(
     libraries decoys have fewer of them (e.g. by up to 0.18 at a position where
     the whitelist is 70% one base; under 0.03 for uniform libraries).
     Candidates within ``min_mismatches - 1`` mismatches of a whitelist barcode are
-    dropped, as are whitelist barcodes and duplicates.  With the default of 2, a
-    real read with one sequencing error cannot match a decoy exactly.
+    dropped, as are whitelist barcodes and duplicates, and (``match_complexity``)
+    candidates simpler than every whitelist barcode.  With the default of 2, a real
+    read with one sequencing error cannot match a decoy exactly.
 
     With ``match_density``, the decoys are also as crowded as the whitelist, so
     one-mismatch correction (:func:`correct_mismatches` with
@@ -5929,6 +6070,11 @@ def make_decoy_barcodes(
         before giving up.
     :param match_density: Match the whitelist's density of one-mismatch neighbors.
     :param seed: Random seed; the result is deterministic for a given seed.
+    :param match_complexity: Drop candidates simpler than every whitelist barcode:
+        with a longer run of one base, or more of one base, than any whitelist
+        barcode has.  Permuting positions independently makes long runs more often
+        than designed libraries have them, and a homopolymer-rich decoy collects
+        more low-complexity reads than any target does.
     :return: Object array of unique decoy barcodes (Python strings), fewer than
         ``n`` (with a warning) if the whitelist leaves too little room.  The order
         carries no meaning.
@@ -5975,12 +6121,28 @@ def make_decoy_barcodes(
         rows = np.ascontiguousarray(letters[codes - 1])
         return rows.view(f"<U{length}").ravel().tolist()
 
+    max_run, max_top = (int(x.max()) for x in _complexity(target_codes))
+
+    def simple_enough(codes: NDArray) -> NDArray:
+        """No longer runs, nor more of one base, than any whitelist barcode."""
+        if not match_complexity:
+            return np.ones(len(codes), dtype=bool)
+        run, top = _complexity(codes)
+        return (run <= max_run) & (top <= max_top)
+
     # whether each row of candidate codes is far enough from the whitelist
     far_enough: Callable[[NDArray], NDArray]
     if min_mismatches == 2:
         # one sorted lookup per position instead of a nearest-neighbor search
         def far_enough(codes: NDArray) -> NDArray:
             return target_index().count_within(codes) == 0
+
+    elif min_mismatches > 2 and (
+        masked := _masked_key_index(target_codes - 1, len(alphabet), min_mismatches - 1)
+    ):
+        # one sorted lookup per set of min_mismatches - 1 positions
+        def far_enough(codes: NDArray) -> NDArray:
+            return ~_masked_any(masked, codes.astype(np.int64) - 1)
 
     elif min_mismatches > 2:
         index = _fit_whitelist(targets)
@@ -6005,6 +6167,7 @@ def make_decoy_barcodes(
         # codes are 1..A, never 0, so fixed-width bytes keep every row intact
         uniq = np.unique(np.ascontiguousarray(codes, np.uint8).view(f"S{length}"))
         codes = uniq.view(np.uint8).reshape(-1, length)
+        codes = codes[simple_enough(codes)]
         codes = codes[far_enough(codes)]
         cand = [c for c in to_str(codes) if c not in seen]
         cand = [cand[i] for i in rng.permutation(len(cand))[:k]]

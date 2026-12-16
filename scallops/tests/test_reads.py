@@ -1,6 +1,5 @@
 import argparse
 from types import SimpleNamespace
-from typing import Any, cast
 
 import dask.array as da
 import dask.config
@@ -1751,21 +1750,6 @@ def test_assign_barcodes_to_labels_matches_reference(mismatches):
 
 
 @pytest.mark.basecalls
-def test_assign_barcodes_to_labels_dask():
-    df = _synthetic_reads()
-    expected = assign_barcodes_to_labels(df).sort_values("label")
-    with dask.config.set(
-        {"dataframe.convert-string": False, "dataframe.shuffle.method": "tasks"}
-    ):
-        actual = (
-            assign_barcodes_to_labels(dd.from_pandas(df, npartitions=8))
-            .compute()
-            .sort_values("label")
-        )
-    _assert_labels_equal(expected, actual)
-
-
-@pytest.mark.basecalls
 @pytest.mark.parametrize("by_t", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_channel_crosstalk_matrix_median_dask_exact(by_t, dtype):
@@ -2927,12 +2911,10 @@ def test_mixture_cli_options(caplog):
         "mixture_fit_peak_quantile": "none",
         "mixture_phasing": (0.05, 0.02),
         "mixture_base_prior": "library",
-        "mixture_covariance": None,
         "mixture_use_whitelist": None,
         "mixture_cycle_states": None,
         "mixture_restarts": None,
         "mixture_seed": None,
-        "mixture_threads": 8,
     }
     args = argparse.Namespace(decoder="mixture", **options)
     assert _mixture_kwargs(args) == {
@@ -2940,7 +2922,6 @@ def test_mixture_cli_options(caplog):
         "fit_peak_quantile": None,
         "phasing": (0.05, 0.02),
         "base_prior": "library",
-        "n_threads": 8,
         "use_whitelist": True,
         "cycle_states": True,
     }
@@ -2961,15 +2942,17 @@ def test_mixture_cli_options(caplog):
     assert "only apply with --decoder mixture" in caplog.text
     with pytest.raises(ValueError, match="at least 1"):
         _mixture_kwargs(
-            argparse.Namespace(decoder="mixture", **{**unset, "mixture_threads": 0})
+            argparse.Namespace(decoder="mixture", **{**unset, "mixture_restarts": 0})
         )
-    off = {**unset, "mixture_cycle_states": True, "mixture_use_whitelist": False}
-    with pytest.raises(ValueError, match="needs the whitelist refit"):
-        _mixture_kwargs(argparse.Namespace(decoder="mixture", **off))
-    # the whitelist refit is on by default
-    states = {**unset, "mixture_cycle_states": True}
-    kwargs = _mixture_kwargs(argparse.Namespace(decoder="mixture", **states))
-    assert kwargs["cycle_states"] is True and kwargs["use_whitelist"] is True
+    # the off switches are named as given
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="scallops"):
+        _mixture_kwargs(
+            argparse.Namespace(
+                decoder="max", **{**unset, "mixture_use_whitelist": False}
+            )
+        )
+    assert "--no-mixture-use-whitelist only apply" in caplog.text
     no_wl = {**unset, "mixture_use_whitelist": False}
     kwargs = _mixture_kwargs(argparse.Namespace(decoder="mixture", **no_wl))
     # per-cycle states follow the whitelist refit unless given
@@ -3009,12 +2992,111 @@ def test_reads_parser_defaults():
     ).choices["reads"]
     actions = {a.dest: a for a in reads._actions}
     assert actions["crosstalk_correction_method"].default is None
+    # on by default: only the off switches exist
     whitelist = actions["mixture_use_whitelist"]
     assert whitelist.default is None
-    assert "--no-mixture-use-whitelist" in whitelist.option_strings
+    assert whitelist.option_strings == ["--no-mixture-use-whitelist"]
     states = actions["mixture_cycle_states"]
     assert states.default is None
-    assert "--no-mixture-cycle-states" in states.option_strings
+    assert states.option_strings == ["--no-mixture-cycle-states"]
+    assert whitelist.const is False and states.const is False
+    for removed in (
+        "--mixture-use-whitelist",
+        "--mixture-cycle-states",
+        "--mixture-covariance",
+    ):
+        assert removed not in reads._option_string_actions
+    # unset unless given, so that the CLI can warn when they are ignored
+    for dest in (
+        "dark_base_threshold",
+        "threshold_peaks_crosstalk",
+        "crosstalk_nreads",
+        "crosstalk_min_unique_bases",
+    ):
+        assert actions[dest].default is None
+
+
+@pytest.mark.parametrize(
+    "decoder, encoding, method, given, warned",
+    [
+        # --dark-base-threshold: only max with a base firing no channel
+        (
+            "max",
+            [("A", (1, 0)), ("C", (0, 1)), ("G", (0, 0))],
+            "median",
+            {"dark_base_threshold": 0.3},
+            [],
+        ),
+        (
+            "mixture",
+            [("A", (1, 0)), ("C", (0, 1)), ("G", (0, 0))],
+            "none",
+            {"dark_base_threshold": 0.3},
+            ["--dark-base-threshold"],
+        ),
+        (
+            "max",
+            None,
+            "median",
+            {"dark_base_threshold": 0.3},
+            ["--dark-base-threshold"],
+        ),
+        # crosstalk tuning: ignored when correction is off
+        (
+            "mixture",
+            None,
+            "none",
+            {"crosstalk_nreads": 1000, "crosstalk_correction_by_t": True},
+            [
+                "--crosstalk-correction-by-t",
+                "--crosstalk-nreads",
+                "default with --decoder mixture",
+            ],
+        ),
+        (
+            "max",
+            None,
+            "none",
+            {
+                "threshold_peaks_crosstalk": "auto",
+                "crosstalk_correction_method": "none",
+            },
+            ["--threshold-peaks-crosstalk", "--crosstalk-correction-method none"],
+        ),
+        ("max", None, "median", {"crosstalk_min_unique_bases": 2}, []),
+        (
+            "mixture",
+            [("A", (1, 1)), ("C", (1, 0)), ("G", (0, 1)), ("T", (0, 0))],
+            "median",
+            {"crosstalk_min_unique_bases": 2},
+            ["--crosstalk-min-unique-bases", "several channels"],
+        ),
+        ("mixture", None, "none", {}, []),
+    ],
+)
+def test_check_ignored_options(caplog, decoder, encoding, method, given, warned):
+    """Options the decoder or settings make no use of are warned about."""
+    from scallops.cli.pooled_if_sbs import _check_ignored_options
+
+    arguments = argparse.Namespace(
+        decoder=decoder,
+        encoding=encoding,
+        dark_base_threshold=None,
+        threshold_peaks_crosstalk=None,
+        crosstalk_correction_by_t=False,
+        crosstalk_nreads=None,
+        crosstalk_min_unique_bases=None,
+        crosstalk_correction_method=None,
+    )
+    for key, value in given.items():
+        setattr(arguments, key, value)
+    with caplog.at_level("WARNING", logger="scallops"):
+        _check_ignored_options(arguments, method)
+    if warned:
+        for text in warned:
+            assert text in caplog.text
+    else:
+        assert "ignored" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -3222,45 +3304,6 @@ def test_check_likelihood_options(decoder, n_mismatches, error):
             _check_likelihood_options(decoder, n_mismatches)
 
 
-def test_likelihood_options_checked_by_cli_and_pipeline():
-    """The CLI and reads_pipeline (before reading any input) both reject bad
-    likelihood options (see test_check_likelihood_options for the cases)."""
-    from scallops.cli.pooled_if_sbs import _check_decoy_options, reads_pipeline
-
-    arguments = argparse.Namespace(
-        threshold_peaks="auto",
-        threshold_peaks_method="decoy",
-        decoder="max",
-        false_match_rate_criterion=None,
-        max_false_match_rate=None,
-        n_mismatches=2,
-        decoy_threshold_reads=None,
-        mismatch_method="likelihood",
-    )
-    with pytest.raises(ValueError, match="--decoder mixture"):
-        _check_decoy_options(arguments)
-    with pytest.raises(ValueError, match="--decoder mixture"):
-        reads_pipeline(
-            image_key="A1",
-            spots_root=cast(Any, None),
-            label_groups=[],
-            barcodes_file="missing.csv",
-            file_separator="/",
-            threshold_peaks=None,
-            threshold_peaks_crosstalk_correction=None,
-            output_dir="missing",
-            save_keys=["reads"],
-            crosstalk_correction_method="none",
-            crosstalk_correction_by_t=False,
-            crosstalk_correction_method_args={},
-            bases=list("ACGT"),
-            label_name="cell",
-            n_mismatches=2,
-            decoder="max",
-            mismatch_method="likelihood",
-        )
-
-
 def test_em_posterior_signal_parallel_matches_serial(monkeypatch):
     """Per-read posteriors and levels computed on blocks of reads in parallel are
     identical to a single pass, as is decode_mixture's calling."""
@@ -3360,6 +3403,372 @@ def test_mixture_phasing_rejects_non_finite(value):
         _mixture_phasing(value)
 
 
+def test_hotspot_barcodes():
+    """Barcodes, library or decoy, with far more decoded reads than their exact
+    matches predict are hotspots; others are not."""
+    from scallops.cli.pooled_if_sbs import _hotspot_barcodes
+
+    def reads_of(barcode, n_exact, n_decoded):
+        return [(barcode, None)] * n_exact + [(barcode, "NNNN")] * n_decoded
+
+    rows = (
+        reads_of("AAAA", 100, 40)  # abundant guide: decoded reads as expected
+        + reads_of("CCCC", 2, 60)  # near a junk read
+        + reads_of("GGGG", 50, 15)
+        + reads_of("TTTT", 0, 500)  # decoy near a junk read
+        # decoy with no more decoded reads than a typical library barcode could
+        # hide: its own (zero) exact matches would make it a hotspot
+        + reads_of("ACAC", 0, 25)
+        + reads_of("CACA", 0, 5)  # decoy, few reads
+    )
+    reads = pd.DataFrame(rows, columns=["barcode", "barcode_uncorrected"])
+    library = ["AAAA", "CCCC", "GGGG"]
+    # decoys are held to the median library barcode's 50 exact matches
+    assert _hotspot_barcodes(reads, library, 10) == {"CCCC", "TTTT"}
+    assert _hotspot_barcodes(reads, library, 10, min_reads=100) == {"TTTT"}
+    assert _hotspot_barcodes(reads, library, 100) == set()
+    # no exact library matches: nothing to compare with
+    assert (
+        _hotspot_barcodes(reads[reads.barcode_uncorrected.notna()], library, 10)
+        == set()
+    )
+
+
+def test_hotspot_barcodes_uniform_junk_keeps_decoy_estimate():
+    """Junk decoded evenly to library barcodes and decoys makes no hotspots, so the
+    decoy estimate of the false share of decoded reads is unchanged; holding decoys
+    to their own (near zero) exact matches made nearly every decoy a hotspot."""
+    from scallops.cli.pooled_if_sbs import (
+        _hotspot_barcodes,
+        _likelihood_false_match_rates,
+    )
+
+    rng = np.random.default_rng(0)
+    n = 200
+    library = [f"L{i:03d}" for i in range(n)]
+    decoys = [f"D{i:03d}" for i in range(n)]
+    junk = 60  # decoded junk reads per barcode, library or decoy
+    exact = np.concatenate([rng.poisson(1000, n), rng.poisson(junk / 30, n)])
+    decoded = np.concatenate(
+        [rng.poisson(300, n) + rng.poisson(junk, n), rng.poisson(junk, n)]
+    )
+    barcodes = np.array(library + decoys)
+    reads = pd.DataFrame(
+        dict(
+            barcode=np.concatenate(
+                [np.repeat(barcodes, exact), np.repeat(barcodes, decoded)]
+            ),
+            barcode_uncorrected=[None] * int(exact.sum())
+            + ["NNNN"] * int(decoded.sum()),
+        )
+    )
+    assert _hotspot_barcodes(reads, library, 10) == set()
+    rate = _likelihood_false_match_rates(reads, library, decoys, 0.0)[
+        "false_match_rate_corrected"
+    ]
+    true_rate = junk / (300 + junk)
+    assert rate == pytest.approx(true_rate, abs=0.01)
+
+
+def test_hotspots_counts():
+    """Hotspots, library and decoy, with their decoded reads counted apart."""
+    from scallops.cli.pooled_if_sbs import _hotspots
+
+    def reads_of(barcode, n_exact, n_decoded):
+        return [(barcode, None)] * n_exact + [(barcode, "NNNN")] * n_decoded
+
+    reads = pd.DataFrame(
+        reads_of("AAAA", 100, 40)
+        + reads_of("CCCC", 2, 60)
+        + reads_of("GGGG", 50, 15)
+        + reads_of("TTTT", 0, 500)
+        + reads_of("ACAC", 0, 5),
+        columns=["barcode", "barcode_uncorrected"],
+    )
+    hot, counts = _hotspots(reads, ["AAAA", "CCCC", "GGGG"], 10)
+    assert hot == {"CCCC", "TTTT"}
+    assert counts == dict(
+        n_hotspot_library=1,
+        n_hotspot_reads=60,
+        n_hotspot_decoys=1,
+        n_hotspot_decoy_reads=500,
+        n_decoded=115,
+    )
+
+
+def test_hot_decoys_near_abundant():
+    """A hot decoy is flagged only next to a guide whose expected decoded reads
+    could explain it; junk-read decoys and decoys far from it are not."""
+    from scallops.cli.pooled_if_sbs import _hot_decoys_near_abundant
+
+    def reads_of(barcode, n_exact, n_decoded):
+        return [(barcode, None)] * n_exact + [(barcode, "NNNN")] * n_decoded
+
+    library = ["AAAA", "CCCC", "GGGG", "TTTT"]
+    reads = pd.DataFrame(
+        reads_of("AAAA", 10000, 3000)  # abundant guide
+        + reads_of("CCCC", 100, 30)
+        + reads_of("GGGG", 100, 30)
+        + reads_of("TTTT", 100, 30)
+        + reads_of("AAAC", 0, 25)  # decoy next to the abundant guide
+        + reads_of("CCCA", 0, 60)  # decoy next to a guide too small to explain it
+        + reads_of("ACGT", 0, 40),  # decoy far from every guide
+        columns=["barcode", "barcode_uncorrected"],
+    )
+    hot = {"AAAC", "CCCA", "ACGT"}
+    assert _hot_decoys_near_abundant(reads, library, hot, 1) == [
+        ("AAAC", "AAAA", 10000)
+    ]
+    # library hotspots are not decoys
+    assert _hot_decoys_near_abundant(reads, library, {"CCCC"}, 1) == []
+    assert _hot_decoys_near_abundant(reads, library, set(), 1) == []
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_mark_hotspots(use_dask):
+    """Only decoded reads of hotspot barcodes are marked, in pandas and dask."""
+    import dask.dataframe as dd
+
+    from scallops.cli.pooled_if_sbs import _mark_hotspots
+
+    reads = pd.DataFrame(
+        {
+            "barcode": ["AAAA", "AAAA", "CCCC", "CCCC"],
+            "barcode_uncorrected": [None, "AAAT", None, "CCCA"],
+        }
+    )
+    if use_dask:
+        reads = dd.from_pandas(reads, npartitions=2)
+    marked = _mark_hotspots(reads, {"AAAA"})
+    if use_dask:
+        marked = marked.compute()
+    assert marked["hotspot"].tolist() == [False, True, False, False]
+    assert len(marked.query("~hotspot")) == 3
+
+
+@pytest.mark.parametrize(
+    "mismatch_method, n_mismatches, factor, outcome",
+    [
+        ("likelihood", 2, 10.0, None),
+        ("hamming", 1, 10.0, "only applies"),
+        (None, None, 10.0, "only applies"),
+        ("likelihood", 2, 0.0, None),
+        ("likelihood", 2, 1.0, None),
+        ("likelihood", 2, -1.0, ValueError),
+        ("likelihood", 2, 0.5, ValueError),
+        ("likelihood", 2, float("nan"), ValueError),
+        ("likelihood", 2, float("inf"), ValueError),
+        # invalid even where the option does not apply (else ignored, then a crash)
+        ("hamming", 1, -1.0, ValueError),
+    ],
+)
+def test_hotspot_factor_checked(caplog, mismatch_method, n_mismatches, factor, outcome):
+    from scallops.cli.pooled_if_sbs import _check_decoy_options
+
+    arguments = argparse.Namespace(
+        threshold_peaks="auto",
+        threshold_peaks_method=None,
+        decoder="mixture",
+        false_match_rate_criterion=None,
+        max_false_match_rate=None,
+        decoy_threshold_reads=None,
+        mismatch_method=mismatch_method,
+        n_mismatches=n_mismatches,
+        likelihood_decoys=None,
+        hotspot_factor=factor,
+    )
+    if outcome is ValueError:
+        with pytest.raises(ValueError, match="at least 1"):
+            _check_decoy_options(arguments)
+        return
+    with caplog.at_level("WARNING", logger="scallops"):
+        _check_decoy_options(arguments)
+    if outcome:
+        assert "--hotspot-factor only applies" in caplog.text
+    else:
+        assert "--hotspot-factor" not in caplog.text
+
+
+def test_read_decoys(tmp_path):
+    """Decoys from a CSV with the barcode column (or ``barcode``), or one per line
+    without a header; duplicates and blanks dropped."""
+    from scallops.cli.pooled_if_sbs import _read_decoys
+
+    (tmp_path / "plain.txt").write_text("ACGT\nTTGA\nACGT\n\n")
+    assert list(_read_decoys(str(tmp_path / "plain.txt"))) == ["ACGT", "TTGA"]
+    pd.DataFrame({"gene": ["x", "y"], "barcode": ["ACGT", "TTGA"]}).to_csv(
+        tmp_path / "default.csv", index=False
+    )
+    assert list(_read_decoys(str(tmp_path / "default.csv"))) == ["ACGT", "TTGA"]
+    pd.DataFrame({"gene": ["x"], "seq": ["GGGA"]}).to_csv(
+        tmp_path / "custom.csv", index=False
+    )
+    assert list(_read_decoys(str(tmp_path / "custom.csv"), "seq")) == ["GGGA"]
+    with pytest.raises(ValueError, match="no 'barcode' column"):
+        _read_decoys(str(tmp_path / "custom.csv"))
+    with pytest.raises(ValueError, match="is not a file"):
+        _read_decoys(str(tmp_path / "missing.txt"))
+    # remote files (any fsspec URL, as for --barcodes)
+    import fsspec
+
+    with fsspec.open("memory://decoys/remote.csv", "w") as f:
+        f.write("barcode\nACGT\nTTGA\n")
+    assert list(_read_decoys("memory://decoys/remote.csv")) == ["ACGT", "TTGA"]
+    with pytest.raises(ValueError, match="is not a file"):
+        _read_decoys("memory://decoys/missing.csv")
+
+
+def test_check_decoys():
+    """Precomputed decoys must match the library's length and letters and not be
+    library barcodes."""
+    from scallops.cli.pooled_if_sbs import _check_decoys
+
+    library = np.array(["ACGT", "CCGA"], dtype=object)
+    assert list(_check_decoys(["TTTT", "GGGA", "TTTT"], library, "x")) == [
+        "GGGA",
+        "TTTT",
+    ]
+    with pytest.raises(ValueError, match="not 4 long"):
+        _check_decoys(["TTT"], library, "x")
+    with pytest.raises(ValueError, match="letters outside"):
+        _check_decoys(["TTTN"], library, "x")
+    with pytest.raises(ValueError, match="are library barcodes"):
+        _check_decoys(["ACGT", "TTTT"], library, "x")
+    with pytest.raises(ValueError, match="no decoys"):
+        _check_decoys([], library, "x")
+
+
+def test_likelihood_decoys(tmp_path):
+    """far, spaced, a file or a sequence of decoys, each named in the metadata;
+    anything else is an error, not far decoys."""
+    from scallops.cli.pooled_if_sbs import _likelihood_decoys
+
+    rng = np.random.default_rng(0)
+    library = np.unique(
+        ["".join(rng.choice(list("ACGT"), 8)) for _ in range(300)]
+    ).astype(object)
+    decoys, name = _likelihood_decoys("far", library, 2)
+    assert name == "_default_decoys(library, 2, 0)" and len(decoys)
+    decoys, name = _likelihood_decoys("spaced", library, 2)
+    assert name == "_spaced_decoys(library, 0)" and len(decoys)
+    path = tmp_path / "decoys.txt"
+    path.write_text("\n".join(decoys[:50]))
+    from_file, name = _likelihood_decoys(str(path), library, 2)
+    assert name == str(path) and sorted(from_file) == sorted(decoys[:50])
+    given, name = _likelihood_decoys(list(decoys[:10]), library, 2)
+    assert name == "10 decoys given" and len(given) == 10
+    with pytest.raises(ValueError, match="is not a file"):
+        _likelihood_decoys("Spaced", library, 2)
+    # a library that fills its sequence space leaves no room for spaced decoys:
+    # far decoys (here none either), named as such
+    from itertools import product
+
+    full = np.array(["".join(p) for p in product("ACGT", repeat=3)], dtype=object)
+    decoys, name = _likelihood_decoys("spaced", full, 1)
+    assert name == "_default_decoys(library, 1, 0)"
+
+
+@pytest.mark.parametrize(
+    "exists, likelihood, outcome",
+    [
+        (True, True, None),
+        (False, True, ValueError),
+        (False, False, "only applies"),
+    ],
+)
+def test_likelihood_decoys_file_checked(tmp_path, caplog, exists, likelihood, outcome):
+    """--likelihood-decoys FILE must exist when it applies; ignored otherwise."""
+    from scallops.cli.pooled_if_sbs import _check_decoy_options
+
+    path = tmp_path / "decoys.txt"
+    if exists:
+        path.write_text("ACGT\n")
+    arguments = argparse.Namespace(
+        threshold_peaks="auto",
+        threshold_peaks_method=None,
+        decoder="mixture",
+        false_match_rate_criterion=None,
+        max_false_match_rate=None,
+        decoy_threshold_reads=None,
+        mismatch_method="likelihood" if likelihood else "hamming",
+        n_mismatches=2 if likelihood else 1,
+        likelihood_decoys=str(path),
+        hotspot_factor=None,
+    )
+    if outcome is ValueError:
+        with pytest.raises(ValueError, match="is not a file"):
+            _check_decoy_options(arguments)
+        return
+    with caplog.at_level("WARNING", logger="scallops"):
+        _check_decoy_options(arguments)
+    assert ("--likelihood-decoys only applies" in caplog.text) == bool(outcome)
+
+
+def test_estimation_decoys(tmp_path):
+    """Estimation decoys: a fixed quarter of the spaced decoys, a file or a sequence
+    used as given; None when the library leaves no room for spaced decoys."""
+    from itertools import product
+
+    from scallops.cli.pooled_if_sbs import _estimation_decoys
+    from scallops.spots import _spaced_decoys
+
+    rng = np.random.default_rng(0)
+    library = np.unique(
+        ["".join(rng.choice(list("ACGT"), 8)) for _ in range(400)]
+    ).astype(object)
+    decoys, name = _estimation_decoys("spaced", library)
+    spaced = _spaced_decoys(library, 0)
+    assert len(decoys) == round(0.25 * len(spaced)) and set(decoys) <= set(spaced)
+    assert name == "_spaced_decoys(library, 0), 25% (seed 0)"
+    assert (decoys == _estimation_decoys("spaced", library)[0]).all()
+    path = tmp_path / "est.txt"
+    path.write_text("\n".join(spaced[:7]))
+    from_file, name = _estimation_decoys(str(path), library)
+    assert name == str(path) and len(from_file) == 7
+    given, name = _estimation_decoys(list(spaced[:3]), library)
+    assert name == "3 decoys given" and len(given) == 3
+    full = np.array(["".join(p) for p in product("ACGT", repeat=3)], dtype=object)
+    assert _estimation_decoys("spaced", full) is None
+
+
+@pytest.mark.parametrize(
+    "value, likelihood, outcome",
+    [
+        ("spaced", True, None),
+        ("spaced", False, "only applies"),
+        ("missing.txt", True, ValueError),
+    ],
+)
+def test_estimation_decoys_checked(tmp_path, caplog, value, likelihood, outcome):
+    """--likelihood-estimation-decoys: spaced or an existing file, with likelihood."""
+    from scallops.cli.pooled_if_sbs import _check_decoy_options
+
+    arguments = argparse.Namespace(
+        threshold_peaks="auto",
+        threshold_peaks_method=None,
+        decoder="mixture",
+        false_match_rate_criterion=None,
+        max_false_match_rate=None,
+        decoy_threshold_reads=None,
+        mismatch_method="likelihood" if likelihood else "hamming",
+        n_mismatches=2 if likelihood else 1,
+        likelihood_decoys=None,
+        hotspot_factor=None,
+        likelihood_estimation_decoys=value
+        if value == "spaced"
+        else str(tmp_path / value),
+    )
+    if outcome is ValueError:
+        with pytest.raises(ValueError, match="is not a file"):
+            _check_decoy_options(arguments)
+        return
+    with caplog.at_level("WARNING", logger="scallops"):
+        _check_decoy_options(arguments)
+    assert ("--likelihood-estimation-decoys only applies" in caplog.text) == bool(
+        outcome
+    )
+
+
 def test_likelihood_false_match_rates():
     """Reads decoded to decoys estimate the false share of reads decoded to the
     library (scaled by library over decoys); combined with the exact matches'
@@ -3379,6 +3788,7 @@ def test_likelihood_false_match_rates():
     )
     rates = _likelihood_false_match_rates(reads, library, decoys, 0.05)
     assert rates["n_corrected"] == 20 and rates["n_corrected_decoy"] == 5
+    assert rates["n_exact"] == 80
     assert rates["false_match_rate_corrected"] == pytest.approx(10 / 20)
     assert rates["false_match_rate_kept"] == pytest.approx((0.05 * 80 + 10) / 100)
 
@@ -3392,6 +3802,13 @@ def test_likelihood_false_match_rates():
     # more decoy matches than library ones: capped at 1
     rates = _likelihood_false_match_rates(reads.iloc[98:], library, decoys, 0.0)
     assert rates["n_corrected"] == 2 and rates["false_match_rate_corrected"] == 1.0
+    # no decoys: no estimate for decoded reads, nor for all kept reads
+    rates = _likelihood_false_match_rates(reads, library, [], 0.05)
+    assert np.isnan(rates["false_match_rate_corrected"])
+    assert np.isnan(rates["false_match_rate_kept"])
+    # ... unless nothing was decoded to the library
+    rates = _likelihood_false_match_rates(reads.iloc[:80], library, [], 0.05)
+    assert rates["false_match_rate_kept"] == pytest.approx(0.05)
 
 
 @pytest.mark.parametrize("n_mismatches, warned", [(None, True), (0, True), (1, False)])

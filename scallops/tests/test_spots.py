@@ -1263,6 +1263,133 @@ def test_default_decoys_as_far_as_library(n_mismatches):
 
 
 @pytest.mark.basecalls
+@pytest.mark.parametrize("min_distance", [1, 2])
+def test_spaced_decoys(min_distance):
+    """Spaced decoys have as many library barcodes near them as library barcodes
+    have, are no closer to the library or each other than library barcodes are to
+    each other, are no simpler than the library, and are deterministic."""
+    from scallops.spots import (
+        _barcode_alphabet,
+        _complexity,
+        _encode_alphabet,
+        _neighbor_counts,
+        _neighbor_counts_codes,
+        _spaced_decoys,
+    )
+
+    rng = np.random.default_rng(0)
+    if min_distance == 1:
+        library = np.unique(_random_barcodes(rng, 3000, 9))
+    else:
+        library = _barcodes_min_distance(rng, 1500, 9, 2)
+    decoys = _spaced_decoys(library, 0)
+    assert len(decoys) == len(library)
+    assert len(set(decoys)) == len(decoys) and not set(decoys) & set(library)
+    assert (decoys == _spaced_decoys(library, 0)).all()
+    alphabet = _barcode_alphabet(library)
+    lib = _encode_alphabet(library, alphabet)
+    dec = _encode_alphabet(decoys, alphabet)
+    lib_counts = _neighbor_counts(lib, lib, 3).astype(float)
+    lib_counts[:, 0] -= 1
+    assert lib_counts[:, :min_distance].sum() == 0 or min_distance == 1
+    dec_counts = _neighbor_counts(dec, lib, 3)
+    assert dec_counts[:, :min_distance].sum() == 0
+    for d in (min_distance, min_distance + 1):
+        assert dec_counts[:, d].mean() == pytest.approx(
+            lib_counts[:, d].mean(), rel=0.1
+        )
+    if min_distance > 1:
+        within = _neighbor_counts(dec, dec, min_distance - 1)
+        assert (within[:, 0] == 1).all() and within[:, 1:].sum() == 0
+    run_l, top_l = _complexity(lib)
+    run_d, top_d = _complexity(dec)
+    assert run_d.max() <= run_l.max() and top_d.max() <= top_l.max()
+    # packed and per-position counts agree
+    assert (
+        _neighbor_counts(dec[:100], lib, 3) == _neighbor_counts_codes(dec[:100], lib, 3)
+    ).all()
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_min_distance_4():
+    """A library 4 or more apart gets decoys at least as far from it and from each
+    other (_library_min_distance stops at 3)."""
+    from scallops.spots import (
+        _barcode_alphabet,
+        _encode_alphabet,
+        _library_min_distance,
+        _neighbor_counts,
+        _spaced_decoys,
+    )
+
+    rng = np.random.default_rng(0)
+    library = _barcodes_min_distance(rng, 300, 10, 4)
+    assert _library_min_distance(library) == 3  # capped
+    decoys = _spaced_decoys(library, 0)
+    assert len(decoys) > 0 and not set(decoys) & set(library)
+    alphabet = _barcode_alphabet(library)
+    lib = _encode_alphabet(library, alphabet)
+    dec = _encode_alphabet(decoys, alphabet)
+    assert _neighbor_counts(dec, lib, 3).sum() == 0
+    within = _neighbor_counts(dec, dec, 3)
+    assert (within[:, 0] == 1).all() and within[:, 1:].sum() == 0
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_single_barcode():
+    """One library barcode has no spacing to match: no decoys (callers fall back)."""
+    from scallops.spots import _spaced_decoys
+
+    assert len(_spaced_decoys(np.array(["ACGTACGT"]), 0)) == 0
+
+
+@pytest.mark.basecalls
+def test_make_decoy_barcodes_complexity():
+    """Decoys are no simpler than the whitelist: no longer runs, nor more of one
+    base, than any whitelist barcode has (unless match_complexity=False)."""
+    from scallops.reads import _complexity, _encode_alphabet, make_decoy_barcodes
+
+    rng = np.random.default_rng(3)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    run, top = _complexity(_encode_alphabet(library, list("ACGT")))
+    library = library[(run <= 3) & (top <= 5)]
+    for kwargs in ({}, dict(match_density=False), dict(min_mismatches=3)):
+        decoys = make_decoy_barcodes(library, seed=0, **kwargs)
+        assert len(decoys) > 0
+        run_d, top_d = _complexity(_encode_alphabet(decoys, list("ACGT")))
+        assert run_d.max() <= 3 and top_d.max() <= 5
+    loose = make_decoy_barcodes(library, seed=0, match_complexity=False)
+    run_d, top_d = _complexity(_encode_alphabet(loose, list("ACGT")))
+    assert run_d.max() > 3 or top_d.max() > 5
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_full_space():
+    """A library that fills its sequence space leaves no room for decoys."""
+    from itertools import product
+
+    from scallops.spots import _spaced_decoys
+
+    library = np.array(["".join(p) for p in product("ACGT", repeat=3)])
+    assert len(_spaced_decoys(library, 0)) == 0
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_no_simpler_than_library():
+    """A library without long runs gets no decoys with longer runs, even though
+    substitutions into library barcodes can make them."""
+    from scallops.spots import _complexity, _encode_alphabet, _spaced_decoys
+
+    rng = np.random.default_rng(1)
+    library = np.unique(_random_barcodes(rng, 2000, 8))
+    run, _ = _complexity(_encode_alphabet(library, list("ACGT")))
+    library = library[run <= 2]
+    decoys = _spaced_decoys(library, 0)
+    run_d, _ = _complexity(_encode_alphabet(decoys, list("ACGT")))
+    assert run_d.max() <= 2
+
+
+@pytest.mark.basecalls
 def test_default_decoys_beyond_n_mismatches():
     """Decoys are more than n_mismatches from the library, even when library barcodes
     are closer to each other; reads matching closer decoys would count as library."""

@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import dask.array as da
 import dask.dataframe as dd
+import numba
 import numpy as np
 import pandas as pd
 import skimage
@@ -37,6 +38,7 @@ from scallops.envir import SCALLOPS_IMAGE_SCALE
 from scallops.features.spots import _download_ufish_model, _load_ufish_model
 from scallops.reads import (
     _barcode_alphabet,
+    _complexity,
     _encode_alphabet,
     _fit_whitelist,
     _hamming_distance,
@@ -698,6 +700,256 @@ def _default_decoys(library: NDArray, n_mismatches: int, seed: int) -> NDArray:
     return make_decoy_barcodes(
         library, n=n, min_mismatches=min_mismatches, match_density=False, seed=seed
     )
+
+
+@numba.njit(cache=True, nogil=True)
+def _neighbor_counts_codes(query: NDArray, ref: NDArray, max_distance: int) -> NDArray:
+    """:func:`_neighbor_counts` on ``(barcode, position)`` codes."""
+    n_query, length = query.shape
+    out = np.zeros((n_query, max_distance + 1), np.int32)
+    for i in range(n_query):
+        for j in range(ref.shape[0]):
+            d = 0
+            for k in range(length):
+                if query[i, k] != ref[j, k]:
+                    d += 1
+                    if d > max_distance:
+                        break
+            if d <= max_distance:
+                out[i, d] += 1
+    return out
+
+
+@numba.njit(cache=True, nogil=True)
+def _neighbor_counts_packed(
+    query: NDArray, ref: NDArray, low: np.uint64, bits: int, max_distance: int
+) -> NDArray:
+    """:func:`_neighbor_counts` on barcodes packed ``bits`` per position into
+    integers; ``low`` has the lowest bit of each position's field set."""
+    m1 = np.uint64(0x5555555555555555)
+    m2 = np.uint64(0x3333333333333333)
+    m4 = np.uint64(0x0F0F0F0F0F0F0F0F)
+    h01 = np.uint64(0x0101010101010101)
+    out = np.zeros((len(query), max_distance + 1), np.int32)
+    for i in range(len(query)):
+        q = query[i]
+        for j in range(len(ref)):
+            x = q ^ ref[j]
+            y = x
+            for s in range(1, bits):
+                y |= x >> np.uint64(s)
+            y &= low
+            # population count
+            y = y - ((y >> np.uint64(1)) & m1)
+            y = (y & m2) + ((y >> np.uint64(2)) & m2)
+            y = (y + (y >> np.uint64(4))) & m4
+            d = int((y * h01) >> np.uint64(56))
+            if d <= max_distance:
+                out[i, d] += 1
+    return out
+
+
+def _neighbor_counts(query: NDArray, ref: NDArray, max_distance: int) -> NDArray:
+    """``(len(query), max_distance + 1)`` counts of ``ref`` rows at each Hamming
+    distance up to `max_distance` from each ``query`` row (``(barcode, position)``
+    codes of the same width); packed into integers when they fit, about 6x faster."""
+    length = query.shape[1]
+    top = int(max(query.max(initial=0), ref.max(initial=0)))
+    bits = max(1, top.bit_length())
+    if length * bits > 64:
+        return _neighbor_counts_codes(query, ref, max_distance)
+    shifts = (np.arange(length, dtype=np.uint64) * np.uint64(bits))[None]
+
+    def pack(codes: NDArray) -> NDArray:
+        return np.bitwise_or.reduce(codes.astype(np.uint64) << shifts, axis=1)
+
+    low = np.uint64(sum(1 << (bits * k) for k in range(length)))
+    return _neighbor_counts_packed(pack(query), pack(ref), low, bits, max_distance)
+
+
+class _PickedIndex:
+    """Rows picked so far, to check whether a new row is within `radius` mismatches of
+    any of them.
+
+    The positions are split into ``radius + 1`` blocks; two rows within `radius`
+    mismatches agree on at least one whole block (pigeonhole), so only the picked rows
+    sharing a block with the query are compared.  Exact, and at most linear in the
+    picked rows (when blocks are too short to tell rows apart).  ``radius`` 0 or less:
+    nothing is within it (rows are assumed distinct).
+    """
+
+    def __init__(self, length: int, radius: int, capacity: int, dtype) -> None:
+        self.radius = radius
+        self.rows = np.zeros((capacity, length), dtype)
+        self.n = 0
+        self.blocks = (
+            np.array_split(np.arange(length), min(radius + 1, length))
+            if 0 < radius < length
+            else []
+        )
+        self.index: list[dict[bytes, list[int]]] = [{} for _ in self.blocks]
+
+    def any_within(self, row: NDArray) -> bool:
+        if self.radius <= 0 or self.n == 0:
+            return False
+        if self.radius >= self.rows.shape[1]:  # every row is within it
+            return True
+        for block, index in zip(self.blocks, self.index):
+            ids = index.get(row[block].tobytes())
+            # one comparison per bucket; a row in several buckets is just rechecked
+            if ids and ((self.rows[ids] != row).sum(1) <= self.radius).any():
+                return True
+        return False
+
+    def add(self, row: NDArray) -> None:
+        self.rows[self.n] = row
+        for block, index in zip(self.blocks, self.index):
+            index.setdefault(row[block].tobytes(), []).append(self.n)
+        self.n += 1
+
+
+def _spaced_decoys(library: NDArray, seed: int = 0, pool_factor: int = 3) -> NDArray:
+    """Decoys spaced like the library, for likelihood decoding
+    (``--mismatch-method likelihood``).
+
+    Reads decoded to a decoy estimate the false calls among reads decoded to the
+    library only if decoys collect them as library barcodes do.  Most false calls are
+    reads of one barcode, with errors, that fit another better, so decoys need as many
+    library barcodes near them as library barcodes have.  With ``m`` the smallest
+    distance between library barcodes, decoys are picked so that their
+    numbers of library barcodes at ``m`` and ``m + 1`` mismatches follow the library's
+    own joint distribution, none is closer than ``m`` to a library barcode or another
+    decoy, and their sequence complexity matches the library's: the longest run of
+    one letter and the count of the most common letter (low-complexity reads are
+    common, so a decoy simpler than any library barcode collects far more reads).
+    Candidates are library barcodes with ``m`` or ``m + 1`` substitutions
+    (letters that position uses in the library; constant positions never change)
+    and per-position permutations of the library.  Each library barcode's stratum
+    (both neighbor counts, longest run and top count) is matched by a candidate, or,
+    if none is left, at successively coarser strata.
+
+    Unlike :func:`_default_decoys` (at least ``max(n_mismatches + 1, m)`` from the
+    library, so with 2 mismatches they may have no library barcode at 2 mismatches
+    while library barcodes do), these do not depend on the number of mismatches:
+    decoding just adds them to the candidates.  Being as close to library barcodes
+    as those are to each other, they also compete with them, so somewhat fewer reads
+    are decoded to the library.
+
+    :param library: Library barcodes (unique, same length).
+    :param seed: Random seed; the result is deterministic for a given seed.
+    :param pool_factor: Candidates drawn per library barcode for each substitution
+        count.
+    :return: Object array of as many decoys as library barcodes (fewer, with a
+        warning, if the candidates run out); empty for fewer than 2 library
+        barcodes, which have no spacing to match.
+    """
+    library = np.unique(np.asarray(library, dtype=object))
+    n = len(library)
+    if n < 2:  # no spacing to match
+        return np.array([], dtype=object)
+    alphabet = _barcode_alphabet(library)
+    letters_array = np.array(alphabet)
+    lib = _encode_alphabet(library, alphabet)
+    length = lib.shape[1]
+    # the library's true smallest distance (not capped at 3, as
+    # _library_min_distance is), so decoys are never closer to it than that
+    all_counts = _neighbor_counts(lib, lib, length)
+    all_counts[:, 0] -= 1  # itself
+    m = int(np.flatnonzero(all_counts.sum(0))[0])
+    lib_counts = np.zeros((n, m + 2), all_counts.dtype)
+    lib_counts[:, : min(m + 2, length + 1)] = all_counts[:, : m + 2]
+    rng = np.random.default_rng(seed)
+    letters = [np.unique(lib[:, j]) for j in range(length)]
+    variable = np.array([j for j in range(length) if len(letters[j]) > 1])
+    pools = [np.stack([rng.permutation(lib[:, j]) for j in range(length)], 1)]
+    # each position's letters, and each letter's rank among them
+    n_letters = np.array([len(x) for x in letters])
+    table = np.zeros((length, int(lib.max()) + 1), np.int64)
+    rank = np.zeros_like(table)
+    for j, x in enumerate(letters):
+        table[j, : len(x)] = x
+        rank[j, x] = np.arange(len(x))
+    for k in (m, m + 1):
+        if len(variable) < k:
+            continue
+        src = lib[rng.integers(0, n, pool_factor * n)]
+        rows = np.arange(len(src))[:, None]
+        # k distinct variable positions per row, each changed to another letter
+        pos = variable[np.argsort(rng.random((len(src), len(variable))), 1)[:, :k]]
+        step = rng.integers(1, n_letters[pos])
+        new_rank = (rank[pos, src[rows, pos]] + step) % n_letters[pos]
+        src[rows, pos] = table[pos, new_rank]
+        pools.append(src)
+    cand = np.unique(np.concatenate(pools), axis=0)
+    cand_counts = _neighbor_counts(cand, lib, m + 1)
+    run_l, top_l = _complexity(lib)
+    run_c, top_c = _complexity(cand)
+    ok = (
+        (cand_counts[:, :m].sum(1) == 0)
+        & (run_c <= run_l.max())
+        & (top_c <= top_l.max())
+    )
+    cand, cand_counts, run_c, top_c = cand[ok], cand_counts[ok], run_c[ok], top_c[ok]
+
+    near_bins = np.unique(np.quantile(lib_counts[:, m + 1], np.arange(1, 6) / 6))
+    run_lo, run_hi = np.quantile(run_l, [0.05, 0.99]).astype(int)
+    top_lo, top_hi = np.quantile(top_l, [0.05, 0.99]).astype(int)
+
+    def strata(counts: NDArray, run: NDArray, top: NDArray) -> list[NDArray]:
+        """Stratum keys, finest first."""
+        at_m = np.minimum(counts[:, m], 8)
+        near = np.digitize(counts[:, m + 1], near_bins)
+        run_bin = np.clip(run, run_lo, run_hi)
+        top_bin = np.clip(top, top_lo, top_hi)
+        coarse = run_bin * 100 + top_bin
+        return [
+            ((coarse * 10 + at_m) * 10 + near).astype(np.int64),
+            (coarse * 10 + at_m).astype(np.int64),
+            coarse.astype(np.int64),
+            np.zeros(len(counts), np.int64),
+        ]
+
+    keys_l = strata(lib_counts, run_l, top_l)
+    keys_c = strata(cand_counts, run_c, top_c)
+
+    # decoys are no closer to each other than library barcodes are (radius m - 1),
+    # checked against the picked decoys through _PickedIndex
+    picked_index = _PickedIndex(length, m - 1, n, cand.dtype)
+    available = np.ones(len(cand), bool)
+    needed = np.ones(n, bool)
+    picked: list[int] = []
+    order = rng.permutation(len(cand))
+    for level in range(len(keys_l)):
+        need_keys, need_counts = np.unique(keys_l[level][needed], return_counts=True)
+        want = dict(zip(need_keys.tolist(), need_counts.tolist()))
+        got = dict.fromkeys(want, 0)
+        for i in order:
+            if not available[i]:
+                continue
+            key = int(keys_c[level][i])
+            if got.get(key, 0) >= want.get(key, 0):
+                continue
+            if picked_index.any_within(cand[i]):
+                continue
+            available[i] = False
+            picked_index.add(cand[i])
+            picked.append(i)
+            got[key] += 1
+        # mark the library barcodes whose strata were matched at this level
+        for key, count in got.items():
+            idx = np.flatnonzero(needed & (keys_l[level] == key))[:count]
+            needed[idx] = False
+        if not needed.any():
+            break
+    if needed.any():
+        logger.warning(
+            f"Only {len(picked):,} decoys spaced like the library for "
+            f"{n:,} library barcodes."
+        )
+    if not picked:  # the library leaves no room (e.g. it fills a short sequence space)
+        return np.array([], dtype=object)
+    rows = np.ascontiguousarray(letters_array[cand[np.sort(picked)] - 1])
+    return np.array(rows.view(f"<U{length}").ravel().tolist(), dtype=object)
 
 
 def _empty_decoy_thresholds(q: NDArray) -> pd.DataFrame:
