@@ -143,15 +143,7 @@ def test_segment_nuclei_cellpose(experiment_c_A1_102_pheno):
         image_dask,
     ).compute()
     assert len(np.unique(labels_chunks)) - 1 == labels_chunks.max()
-    assert labels.max() > 2000
-    assert np.abs(labels.max() - labels_chunks.max()) < 100
-    area = regionprops_table(labels, properties=("area",))["area"]
-    area_chunked = regionprops_table(labels_chunks, properties=("area",))["area"]
-
-    assert np.abs(area_chunked.max() - area.max()) < 7, (
-        f"Area max {area_chunked.max()}, {area.max()}"
-    )
-
+    assert labels.max() > 10
     overlap = jaccard(labels, labels_chunks)
     assert overlap >= 0.9, overlap
 

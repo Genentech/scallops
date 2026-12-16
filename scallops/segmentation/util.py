@@ -508,7 +508,16 @@ def _download_model(local_model_dir: Path, remote_model_file_name: str | list[st
             if not local_model_file.exists():
                 local_model_file.parent.mkdir(exist_ok=True, parents=True)
                 fs, _ = fsspec.core.url_to_fs(remote_path)
-                fs.get(remote_path, str(local_model_file))
+                # copy to a temporary file first so an interrupted copy doesn't leave a
+                # partial file that would be mistaken for the model
+                tmp_file = local_model_file.with_name(
+                    f".{local_model_file.name}.{os.getpid()}.tmp"
+                )
+                try:
+                    fs.get(remote_path, str(tmp_file))
+                    os.replace(tmp_file, local_model_file)
+                finally:
+                    tmp_file.unlink(missing_ok=True)
 
 
 def _label_pair_counts_chunk(x: NDArray, y: NDArray) -> tuple[NDArray, NDArray]:
