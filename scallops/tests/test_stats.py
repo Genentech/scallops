@@ -150,9 +150,37 @@ def test_compute_area_between_cdfs_repeated_edges(upper):
 
 
 @pytest.mark.stats
-def test_compute_area_between_cdfs_empty_target():
+def test_compute_area_between_cdfs_different_constants():
+    areas, cdfs, edges, _ = compute_area_between_cdfs(
+        np.full(3, 1.0), np.full(5, 5.0), npoints=5
+    )
+
+    np.testing.assert_array_equal(edges, [1, 2, 3, 4, 5])
+    np.testing.assert_array_equal(cdfs["reference"], [1, 1, 1, 1])
+    np.testing.assert_array_equal(cdfs["Target"], [0, 0, 0, 1])
+    assert areas["Target"] == pytest.approx(2.5 / 4)
+
+
+@pytest.mark.stats
+@pytest.mark.parametrize("reference, target", [([], [1]), ([1], []), ([], [])])
+def test_compute_area_between_cdfs_empty_sample(reference, target):
     with pytest.raises(ValueError, match="non-empty"):
-        compute_area_between_cdfs(np.array([1.0, 2.0]), np.array([]))
+        compute_area_between_cdfs(np.array(reference), np.array(target))
+
+
+@pytest.mark.stats
+@pytest.mark.parametrize(
+    "reference, target", [([1, np.nan], [1, 2]), ([1, 2], [np.nan, 2])]
+)
+def test_compute_area_between_cdfs_nan(reference, target):
+    with pytest.raises(ValueError, match="NaN"):
+        compute_area_between_cdfs(np.array(reference), np.array(target))
+
+
+@pytest.mark.stats
+def test_compute_area_between_cdfs_too_few_edges():
+    with pytest.raises(ValueError, match="npoints"):
+        compute_area_between_cdfs(np.array([1]), np.array([2]), npoints=1)
 
 
 @pytest.mark.stats
