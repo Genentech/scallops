@@ -13,9 +13,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        python-version: ["3.13"]
+        python-version: ["3.13", "3.14"]
     steps:
     - uses: actions/checkout@v7.0.1
     - name: Cache test data

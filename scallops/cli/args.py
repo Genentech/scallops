@@ -61,6 +61,19 @@ class _DefaultsHelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
     def _get_help_string(self, action: argparse.Action) -> str | None:
         if action.default is None:
             return action.help
+        default = action.default
+        if (
+            isinstance(default, int)
+            and not isinstance(default, bool)
+            and abs(default) >= 1000
+            and action.help
+            and action.help is not argparse.SUPPRESS
+            and "%(default)" not in action.help
+            and action.option_strings
+            and action.nargs != 0
+        ):
+            # thousands separators for large integers (e.g. 500,000)
+            return f"{action.help} (default: {default:,})"
         return super()._get_help_string(action)
 
 

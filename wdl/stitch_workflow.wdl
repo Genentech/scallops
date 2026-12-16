@@ -28,7 +28,7 @@ workflow stitch_workflow {
 
         String? z_index
         String illumination_agg_method = "mean"
-        String? rename # 2 column CSV file without a header that maps image id to new image id (e.g. 20240909_003053_292-3 -> 1-3)
+        String? rename # 2 column CSV file without a header that maps image id to new image id (e.g. 20240909_003053_292-3 -> 1-3). stitched_image_pattern does not reflect renamed ids
 
         Boolean run_illumination_correction = true
         Int? stitch_cpu
@@ -145,6 +145,10 @@ workflow stitch_workflow {
     output {
         Array[String?] flatfield_images = illumination_correction.output_url
         Array[String] stitched_images = stitch.output_url
-
+        # OME-Zarr containing all stitched images; derived from the stitch outputs so that
+        # consumers wait for stitching to finish
+        String stitch_url = flatten([stitch.output_url, [stitch_output_directory]])[0] + "/stitch.zarr"
+        # pattern of the stitched image names, e.g. {plate}-{well}-{t}
+        String stitched_image_pattern = list_images.groupby_pattern
     }
 }

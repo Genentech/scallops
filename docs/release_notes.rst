@@ -21,24 +21,15 @@ Release Notes
       (``channel_combine``, ``channel_weights``, ``equalize_channels``). With in situ sequencing
       cycles that have no DAPI, aligning on the four base channels is a way to register the cycles
       without a nuclear channel.
-    * The ``granularity`` feature is now measured on the whole``, as CellProfiler does, instead
-      of on each batch of objects, so its values change: the subsampling, background and
-      reconstruction depend on the whole image.
-    * ``scallops find-objects is faster on large label images.
+    * The ``granularity`` and ``neighbors`` features are now measured on the whole image instead
+      of on each batch of objects, so its values change.
     * The features (``intensity``, ``intensitydistribution``,
-      ``intensitydistributionzernike``, ``sizeshape``, ``colocalization``) use cp-measure's
-      numba backends, 1.4x to 70x faster per block depending on the feature. Values equal
-      the NumPy backend's up to rounding (relative differences below 1e-9).
-    * The ``haralick`` feature is computed with cp-measure's texture (numba backend) instead
-      of scallops' own implementation (built on mahotas). Columns are unchanged and values
-      equal the previous ones up to rounding. Its optional parameters are ``scale`` and
-      ``gray_levels``.
+      ``intensitydistributionzernike``, ``sizeshape``, ``colocalization``, ``haralick``) use cp-measure's
+      numba backends, 1.4x to 70x faster per block depending on the feature.
     * Without ``--client`` or ``--dask-cluster``, ``scallops features`` gives each worker of
       its local cluster up to 4 threads (and fewer workers) when computing ``intensity``,
       ``intensitydistribution``, ``haralick`` or ``colocalization``, as it already did for
       ``sizeshape`` and ``intensitydistributionzernike``: their numba kernels release the GIL.
-    * The ``neighbors`` feature is also measured on the whole image, so its values equal cp-measure's on the whole
-      image, whatever the chunks (before, each batch of objects was measured on a crop padded by 100 pixels).
     * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as
       ``intensity`` does, so its values can change for objects whose bounding box reaches
       the edge of their batch's crop.

@@ -9,11 +9,15 @@
 
 ARG BASE_IMAGE=python:3.13-slim-bookworm
 
-# numpy pin from requirements.txt for the cellpose override; copying only this line keeps
-# the cellpose layer cached until the numpy pin changes. grep fails the build if no pin
-FROM ${BASE_IMAGE} AS numpy-pin
-COPY requirements.txt /tmp/
-RUN grep '^numpy==' /tmp/requirements.txt > /numpy-override.txt
+# Extract single pins from the requirement files: numpy (cellpose < 4 override), tensorflow, and
+# cellpose. Each pin goes in its own file so a layer that copies it stays cached until that
+# pin changes. grep fails the build if a pin is missing
+FROM ${BASE_IMAGE} AS pins
+COPY requirements.txt requirements.cellpose.txt /tmp/
+RUN mkdir /pins && \
+    grep '^numpy==' /tmp/requirements.txt > /pins/numpy-override.txt && \
+    grep '^tensorflow==' /tmp/requirements.txt | sed 's/^tensorflow==//' > /pins/tensorflow-version && \
+    grep '^cellpose==' /tmp/requirements.cellpose.txt | sed 's/^cellpose==//' > /pins/cellpose-version
 
 FROM ${BASE_IMAGE}
 COPY --from=docker.io/astral/uv:0.11.30 /uv /uvx /bin/
@@ -45,9 +49,12 @@ RUN if [ "${TORCH}" = "1" ]; then \
 
 # ordered from least to most frequently changed so pin bumps reuse the large layers above
 
-ARG TF_VERSION=2.21.0
+# TF_VERSION defaults to the tensorflow pin in requirements.txt
+ARG TF_VERSION=""
 ARG TF_CUDA="0"
-RUN if [ "${TF_CUDA}" = "1" ]; then \
+COPY --from=pins /pins/tensorflow-version ./
+RUN TF_VERSION="${TF_VERSION:-$(cat tensorflow-version)}" && \
+    if [ "${TF_CUDA}" = "1" ]; then \
       uv pip install tensorflow[and-cuda]==${TF_VERSION}; \
     else \
       uv pip install tensorflow==${TF_VERSION}; \
@@ -76,10 +83,16 @@ RUN if [ "${UFISH}" = "1" ]; then uv pip install -r requirements.ufish.txt; fi
 ARG DASK_ML_VERSION="2025.1.0"
 RUN uv pip install dask-ml==${DASK_ML_VERSION}
 
-# cellpose declares numpy<2.1 but is runtime-compatible with numpy 2.x;
-ARG CELLPOSE_VERSION="3.1.1.2"
-COPY --from=numpy-pin /numpy-override.txt requirements.cellpose.override.txt
-RUN if [ "${CELLPOSE_VERSION}" != "" ]; then uv pip install --overrides requirements.cellpose.override.txt cellpose==${CELLPOSE_VERSION}; fi
+# install cellpose?
+ARG CELLPOSE="1"
+# CELLPOSE_VERSION defaults to the cellpose pin in requirements.cellpose.txt
+ARG CELLPOSE_VERSION=""
+COPY --from=pins /pins/numpy-override.txt requirements.cellpose.override.txt
+COPY --from=pins /pins/cellpose-version ./
+RUN if [ "${CELLPOSE}" = "1" ]; then \
+      uv pip install --overrides requirements.cellpose.override.txt \
+        cellpose==${CELLPOSE_VERSION:-$(cat cellpose-version)}; \
+    fi
 
 # core deps last so their pins win: each uv pip install can change already installed versions.
 # tensorflow is installed in a prior step, so strip it from requirements.txt.
