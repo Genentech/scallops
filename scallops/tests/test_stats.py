@@ -133,6 +133,29 @@ def test_compute_area_between_cdfs(target_area):
 
 
 @pytest.mark.stats
+@pytest.mark.parametrize("upper", [1.0, np.nextafter(1.0, 2.0)])
+def test_compute_area_between_cdfs_repeated_edges(upper):
+    # Even distinct observations can produce repeated edges at float precision.
+    reference = np.array([1.0, upper])
+    target = np.repeat(reference, 3)
+    with np.errstate(divide="raise", invalid="raise"):
+        areas, cdfs, edges, _ = compute_area_between_cdfs(reference, target, npoints=5)
+
+    assert areas["Target"] == 0
+    assert len(edges) == 5
+    np.testing.assert_array_equal(cdfs["reference"], cdfs["Target"])
+    assert np.all(np.isfinite(cdfs["reference"]))
+    assert np.all(np.diff(cdfs["reference"]) >= 0)
+    assert cdfs["reference"][-1] == 1
+
+
+@pytest.mark.stats
+def test_compute_area_between_cdfs_empty_target():
+    with pytest.raises(ValueError, match="non-empty"):
+        compute_area_between_cdfs(np.array([1.0, 2.0]), np.array([]))
+
+
+@pytest.mark.stats
 def test_random_effects_meta_analysis_mannwhitneyu():
     U_statistics_example = [120, 150, 180]
     sample_sizes_example = [(30, 30), (40, 40), (50, 50)]

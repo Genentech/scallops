@@ -3,6 +3,8 @@ Release Notes
 *****************
 
 * Unreleased
+    * ``compute_area_between_cdfs`` now handles repeated bin edges, including
+      identical constant samples, without dividing by zero.
     * ``scallops pooled-sbs spot-detect`` with several ``--sigma-log`` values reports each
       spot once. Peaks are still found at each sigma, but peaks at different sigmas within 1
       pixel of each other are merged, keeping the one with the largest ``peak`` value.

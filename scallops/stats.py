@@ -826,13 +826,13 @@ def compute_area_between_cdfs(
         target = {"Target": target}
 
     def _compute_cdf(data, bin_edges):
-        pdf, _ = np.histogram(data, bins=bin_edges, density=True)
-        scaled_pdf = pdf * np.diff(bin_edges)
-        assert np.isclose(scaled_pdf.sum(), 1), (
-            f"The sum of the scaled PDF does not equal 1 ({scaled_pdf.sum()})"
-        )
-        cdf = np.cumsum(scaled_pdf)
-        return cdf
+        # Normalize counts directly: converting to a density divides by zero
+        # when constant or closely spaced observations produce repeated edges.
+        counts, _ = np.histogram(data, bins=bin_edges)
+        total = counts.sum()
+        if total == 0 or total != np.size(data):
+            raise ValueError("Expected non-empty data within the histogram range.")
+        return np.cumsum(counts) / total
 
     merged = np.concatenate([reference] + list(target.values()), axis=None)
     mini, maxi = np.quantile(merged, [0, 1])
