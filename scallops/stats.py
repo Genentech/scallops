@@ -798,6 +798,7 @@ def compute_area_between_cdfs(
         If True, return the area as raw difference instead of absolute value. Default is False.
     :param plot: bool, optional
         If True, plot the CDFs. Default is False.
+    :raises ValueError: If a sample is empty, contains NaN or infinity, or fewer than two bin edges are requested.
     :return: tuple
         - dict[str, float]: Dictionary of areas between the reference CDF and each target CDF.
         - dict[str, np.ndarray]: Dictionary of CDFs for the reference and each target dataset.
@@ -826,15 +827,19 @@ def compute_area_between_cdfs(
         target = {"Target": target}
 
     def _compute_cdf(data, bin_edges):
-        pdf, _ = np.histogram(data, bins=bin_edges, density=True)
-        scaled_pdf = pdf * np.diff(bin_edges)
-        assert np.isclose(scaled_pdf.sum(), 1), (
-            f"The sum of the scaled PDF does not equal 1 ({scaled_pdf.sum()})"
-        )
-        cdf = np.cumsum(scaled_pdf)
-        return cdf
+        # Normalize counts directly: converting to a density divides by zero
+        # when constant or closely spaced observations produce repeated edges.
+        counts, _ = np.histogram(data, bins=bin_edges)
+        return np.cumsum(counts) / np.size(data)
 
-    merged = np.concatenate([reference] + list(target.values()), axis=None)
+    if npoints < 2:
+        raise ValueError("npoints must be at least 2.")
+    samples = [reference, *target.values()]
+    if any(np.size(sample) == 0 for sample in samples):
+        raise ValueError("Expected non-empty reference and target samples.")
+    merged = np.concatenate(samples, axis=None)
+    if not np.isfinite(merged).all():
+        raise ValueError("CDF data contain NaN or infinity.")
     mini, maxi = np.quantile(merged, [0, 1])
     bin_edges = np.linspace(mini, maxi, num=npoints)
     cdf_ref = _compute_cdf(reference, bin_edges)
