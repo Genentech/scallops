@@ -119,6 +119,9 @@ The Dockerfile accepts these build arguments:
    * - ``TORCH_CUDA``
      - ``0``
      - PyTorch wheel index tag, for example ``cu126``; ``0`` installs the CPU wheel
+   * - ``TF_VERSION``
+     - empty
+     - TensorFlow version; empty uses the pin in ``requirements.txt``
    * - ``TF_CUDA``
      - ``0``
      - ``1`` installs ``tensorflow[and-cuda]``
@@ -128,9 +131,12 @@ The Dockerfile accepts these build arguments:
    * - ``UFISH``
      - ``1``
      - ``0`` skips U-FISH
+   * - ``CELLPOSE``
+     - ``1``
+     - ``0`` skips Cellpose
    * - ``CELLPOSE_VERSION``
-     - ``3.1.1.2``
-     - Cellpose version; empty skips Cellpose
+     - empty
+     - Cellpose version; empty uses the pin in ``requirements.cellpose.txt``
 
 GPU support
 -----------

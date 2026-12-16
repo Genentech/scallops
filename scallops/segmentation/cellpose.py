@@ -13,6 +13,7 @@ Authors:
 import inspect
 import logging
 import math
+import os
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
@@ -108,6 +109,10 @@ def _cellpose(
     eval_kwargs: dict[str, Any] = dict(diameter=diameter)
     if cellpose_version < 4:
         eval_kwargs["channels"] = channels
+    elif cyto is not None:
+        # cellpose 4 guesses the channel axis from the shape, which fails for blocks
+        # with 2 or fewer columns
+        eval_kwargs["channel_axis"] = 0
     eval_kwargs.update(kwargs)
 
     if isinstance(array, da.Array):
@@ -147,8 +152,60 @@ def _create_cellpose_model(**kwargs):
                 )
             model_cls = Cellpose
         else:
-            from cellpose.models import CellposeModel
+            from cellpose.models import (
+                MODEL_DIR,
+                MODEL_NAMES,
+                CellposeModel,
+            )
 
+            # cellpose 4 ignores these with only a log message, which would change
+            # results silently
+            unsupported = {
+                "model_type": "use pretrained_model instead",
+                "channels": "select the nuclei and cyto channels with nuclei_channel "
+                "and cyto_channel",
+                "diam_mean": "it is not used",
+                "nchan": "it is not used",
+            }
+            for key, hint in unsupported.items():
+                if kwargs.get(key) is not None:
+                    raise ValueError(
+                        f"{key} is not supported with cellpose 4 or later, {hint}"
+                    )
+            pretrained_model = kwargs.get(
+                "pretrained_model",
+                inspect.signature(CellposeModel).parameters["pretrained_model"].default,
+            )
+            if (
+                isinstance(pretrained_model, (str, Path))
+                and not Path(pretrained_model).exists()
+            ):
+                name = str(pretrained_model)
+                copy_error: Exception | None = None
+                try:
+                    _download_model(MODEL_DIR, name)
+                except Exception as e:
+                    # for example a missing file, a 403 from S3 without list access, or
+                    # missing credentials; cellpose can still download its own models
+                    copy_error = e
+                local_model_file = MODEL_DIR / name
+                if local_model_file.exists():
+                    # cellpose loads only names it knows, so pass the path
+                    kwargs["pretrained_model"] = str(local_model_file)
+                elif name not in MODEL_NAMES:
+                    # cellpose can download only its own models, and falls back to
+                    # its default model for unknown names
+                    model_dir = os.environ.get("SCALLOPS_MODEL_DIR")
+                    raise ValueError(
+                        f"pretrained_model {name} is not a file, not in {MODEL_DIR}"
+                        + (f" or {model_dir}" if model_dir else "")
+                        + f", and not one of {', '.join(MODEL_NAMES)}"
+                    ) from copy_error
+                elif copy_error is not None:
+                    logger.warning(
+                        f"Unable to copy {name} from SCALLOPS_MODEL_DIR ({copy_error!r}), "
+                        "cellpose will download it"
+                    )
             model_cls = CellposeModel
         # Split constructor arguments from eval arguments; unspecified constructor
         # arguments use the library defaults
@@ -177,10 +234,14 @@ def segment_cells_cellpose(
     :param cyto_channel: Index or list of indices for cyto channel(s). If not provided,
      all channels except for the nuclei channel are used.
     :param diameter: The diameter parameter for cellpose. Also used as the default
-     chunk overlap (`depth`) when segmenting with chunks.
+     chunk overlap (`depth`) when segmenting with chunks. With cellpose 4 or later,
+     `None` segments the image at its original scale; with earlier versions, `None`
+     estimates the diameter.
     :param chunks: Chunk size to perform segmentation using overlapping chunks.
     :param kwargs: Additional arguments to pass to model.eval or model constructor.
-     Pass `depth` to set the chunk overlap.
+     Pass `depth` to set the chunk overlap. With cellpose 4 or later, select the model
+     with `pretrained_model` (default `cpsam_v2`); `model_type`, `channels`,
+     `diam_mean`, and `nchan` are not supported.
     :return: Cell labels.
     """
 
@@ -215,10 +276,14 @@ def segment_nuclei_cellpose(
     :param image: Input image with dimensions (t, c, z, y, x).
     :param nuclei_channel: Index of nuclei channel (typically DAPI).
     :param diameter: The diameter parameter for cellpose. Also used as the default
-     chunk overlap (`depth`) when segmenting with chunks.
+     chunk overlap (`depth`) when segmenting with chunks. With cellpose 4 or later,
+     `None` segments the image at its original scale; with earlier versions, `None`
+     estimates the diameter.
     :param chunks: Chunk size to perform segmentation using overlapping chunks.
     :param kwargs: Additional arguments to pass to model.eval or model constructor.
-     Pass `depth` to set the chunk overlap.
+     Pass `depth` to set the chunk overlap. With cellpose 4 or later, select the model
+     with `pretrained_model` (default `cpsam_v2`); `model_type`, `channels`,
+     `diam_mean`, and `nchan` are not supported.
     :return: Nuclei labels.
     """
 
