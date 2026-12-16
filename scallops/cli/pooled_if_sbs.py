@@ -8,6 +8,7 @@ reads calling, and merging of single-cell sequencing (SCS) and phenotype data.
 """
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -54,6 +55,9 @@ from scallops.io import (
     write_anndata_zarr,
 )
 from scallops.reads import (
+    MIXTURE_BARCODE_DEFAULTS,
+    _encode_barcodes,
+    _label_lookup,
     apply_channel_crosstalk_matrix,
     assign_barcodes_to_labels,
     barcode_n_unique_bases,
@@ -69,7 +73,9 @@ from scallops.reads import (
     peaks_to_bases,
 )
 from scallops.spots import (
+    _default_decoys,
     _find_peaks_deep,
+    _spaced_decoys,
     find_peaks,
     max_filter,
     normalize_base_intensities,
@@ -150,7 +156,9 @@ def spot_detection_pipeline(
     :param iss_channels: List of channel indices used for ISS sequencing.
     :param max_filter_width: Maximum filter width used in spot detection.
     :param z_index: Either 'max' or z-index
-    :param sigma_log: Sigma parameter for log transformation in spot detection.
+    :param sigma_log: Sigma (or sigmas) of the Laplacian-of-Gaussian filter. With
+        several values, peaks at different sigmas within 1 pixel are merged (see
+        :func:`~scallops.spots.find_peaks`); deep-learning methods take one value.
     :param save_keys: List of keys specifying which results to save.
     :param cycles: Optional list of cycle indices to process.
     :param percentile_min: Minimum percentile for normalization
@@ -158,7 +166,7 @@ def spot_detection_pipeline(
     :param eps: Small value added to the denominator for normalization
     :param force: Whether to overwrite existing output
     :param chunks: Tuple specifying chunking size for ISS image.
-    :param peak_neighborhood_size: Peak neighborhood size
+    :param peak_neighborhood_size: Peak neighborhood size (LoG method only)
     :param no_version: Whether to skip version/CLI information in output.
     :param spot_detection_method: Spot detection method to use.
     :param spot_detection_n_cycles: Number of cycles to use for spot detection.
@@ -203,61 +211,63 @@ def spot_detection_pipeline(
             image.data, pmin=percentile_min, pmax=percentile_max, eps=eps
         )
 
-    loged = None
-    std_arr = None
-    maxed = None
     cycles_spot_detection = (
         None if spot_detection_n_cycles is None else np.arange(spot_detection_n_cycles)
     )
+    sigma_log_array = np.array(sigma_log)
+    if sigma_log_array.ndim == 0:
+        sigma_log_array = np.expand_dims(sigma_log_array, 0)
+    # repeated sigmas would give a non-unique sigma coordinate
+    sigma_log_array = pd.unique(sigma_log_array)
+    deep_image = None
     if spot_detection_method != "log":
-        peaks = _find_peaks_deep(
-            image.isel(t=cycles_spot_detection)
-            if cycles_spot_detection is not None
-            else image,
-            peak_neighborhood_size,
-            method=spot_detection_method,
-        )
-    else:
-        sigma_log_array = np.array(sigma_log)
-        if sigma_log_array.ndim == 0:
-            sigma_log_array = np.expand_dims(sigma_log_array, 0)
-        loged_list = []
-        maxed_list = []
-        std_arr_list = []
-        peaks_list = []
-        for sigma in sigma_log_array:
-            if match_ops_image_scale:
-                # include DAPI channel to match ops rescaling
-                loged = transform_log(image, sigma=sigma)
-                loged = loged.isel(c=iss_channels)
-            else:
-                loged = transform_log(image, sigma=sigma)
-
-            maxed = max_filter(loged, max_filter_width)
-            std_arr = std(
-                loged.isel(t=cycles_spot_detection)
-                if cycles_spot_detection is not None
-                else loged
+        if len(sigma_log_array) > 1:
+            raise ValueError(
+                f"Spot detection method {spot_detection_method} takes one --sigma-log "
+                "value (for the `max` image the reads are measured on)"
             )
-            peaks = find_peaks(std_arr, peak_neighborhood_size)
-            loged_list.append(loged)
-            maxed_list.append(maxed)
-            std_arr_list.append(std_arr)
-            peaks_list.append(peaks)
-        loged = (
-            xr.concat(loged_list, dim="sigma") if len(loged_list) > 1 else loged_list[0]
+        deep_image = image.isel(c=iss_channels) if match_ops_image_scale else image
+        if cycles_spot_detection is not None:
+            deep_image = deep_image.isel(t=cycles_spot_detection)
+    # transform_log works in float; convert once rather than once per sigma
+    image = image.copy(data=image.data.astype(float))
+    loged_list = []
+    maxed_list = []
+    std_arr_list = []
+    for sigma in sigma_log_array:
+        if match_ops_image_scale:
+            # include DAPI channel to match ops rescaling
+            loged = transform_log(image, sigma=sigma)
+            loged = loged.isel(c=iss_channels)
+        else:
+            loged = transform_log(image, sigma=sigma)
+
+        maxed = max_filter(loged, max_filter_width)
+        std_arr = std(
+            loged.isel(t=cycles_spot_detection)
+            if cycles_spot_detection is not None
+            else loged
         )
-        maxed = (
-            xr.concat(maxed_list, dim="sigma") if len(maxed_list) > 1 else maxed_list[0]
-        )
-        std_arr = (
-            xr.concat(std_arr_list, dim="sigma")
-            if len(std_arr_list) > 1
-            else std_arr_list[0]
-        )
-        peaks = dd.concat(peaks_list) if len(peaks_list) > 1 else peaks_list[0]
+        loged_list.append(loged)
+        maxed_list.append(maxed)
+        std_arr_list.append(std_arr)
+    loged = xr.concat(loged_list, dim="sigma") if len(loged_list) > 1 else loged_list[0]
+    maxed = xr.concat(maxed_list, dim="sigma") if len(maxed_list) > 1 else maxed_list[0]
+    std_arr = (
+        xr.concat(std_arr_list, dim="sigma")
+        if len(std_arr_list) > 1
+        else std_arr_list[0]
+    )
+    if spot_detection_method != "log":
+        assert deep_image is not None
+        # the reads are measured on `max`, as with the LoG method
+        peaks = _find_peaks_deep(deep_image, method=spot_detection_method)
+    else:
+        # with several sigmas, find_peaks merges a spot found at several sigmas into one
+        # peak, at the sigma with the highest value
+        peaks = find_peaks(std_arr, peak_neighborhood_size)
     dask_delayed: list = []
-    compute = True
+    compute = False
     metadata = cli_metadata() if not no_version else dict()
     metadata["image_metadata"] = image_metadata
     if "log" in save_keys and loged is not None:
@@ -889,6 +899,7 @@ def _decode_reads(
     decoder: Literal["max", "mixture", "polar", "se"],
     encoding: list[tuple[str, tuple[int, ...]]] | None = None,
     dark_base_threshold: float = 0.2,
+    mixture_kwargs: dict | None = None,
 ) -> pd.DataFrame | dd.DataFrame:
     """Call reads with the given decoder.
 
@@ -899,6 +910,8 @@ def _decode_reads(
         None means each channel is the base named by ``spots.c``.
     :param dark_base_threshold: For "max", call the base that fires no channel when
         every channel is below this fraction of the spot's maximum intensity.
+    :param mixture_kwargs: For "mixture", keywords passed to
+        :func:`~scallops.reads.decode_mixture` (fit settings).
     :return: The reads data frame.
     """
     if decoder == "max":
@@ -926,14 +939,11 @@ def _decode_reads(
     )
     if decoder not in decode_funcs:
         raise ValueError(f"Unknown decoder: {decoder}")
-    if encoding is None:
-        return decode_funcs[decoder](spots, barcodes=barcodes)
-    return decode_funcs[decoder](
-        spots,
-        barcodes=barcodes,
-        encoding=np.array([bits for _, bits in encoding], dtype=float),
-        base_labels=[base for base, _ in encoding],
-    )
+    kwargs = dict(mixture_kwargs or {}) if decoder == "mixture" else {}
+    if encoding is not None:
+        kwargs["encoding"] = np.array([bits for _, bits in encoding], dtype=float)
+        kwargs["base_labels"] = [base for base, _ in encoding]
+    return decode_funcs[decoder](spots, barcodes=barcodes, **kwargs)
 
 
 def reads_pipeline(
@@ -964,9 +974,15 @@ def reads_pipeline(
     decoder: Literal["max", "mixture", "polar", "se"] = "max",
     encoding: list[tuple[str, tuple[int, ...]]] | None = None,
     dark_base_threshold: float = 0.2,
+    mixture_kwargs: dict | None = None,
     threshold_peaks_method: Literal["quality", "decoy"] | None = None,
     max_false_match_rate: float | None = None,
     false_match_rate_criterion: Literal["local", "overall"] = "local",
+    decoy_threshold_reads: Literal["corrected", "exact"] = "corrected",
+    mismatch_method: Literal["hamming", "likelihood"] = "hamming",
+    likelihood_decoys: str | Sequence[str] = "far",
+    hotspot_factor: float | None = 10.0,
+    likelihood_estimation_decoys: str | Sequence[str] | None = None,
 ):
     """Run the reads pipeline.
 
@@ -1013,6 +1029,9 @@ def reads_pipeline(
     :param dark_base_threshold: For the "max" decoder, call the base that fires no
         channel in a cycle when every channel is below this fraction of the spot's
         maximum intensity across all cycles.
+    :param mixture_kwargs: For the "mixture" decoder, fit settings passed to
+        :func:`~scallops.reads.decode_mixture`; recorded in the output metadata as
+        ``mixture_fit``.
     :param threshold_peaks_method: How `threshold_peaks="auto"` is chosen: "quality"
         (:func:`~scallops.spots.peak_thresholds_from_reads`, from quality scores) or
         "decoy" (:func:`~scallops.spots.thresholds_from_decoys`, from the
@@ -1024,7 +1043,43 @@ def reads_pipeline(
         :func:`~scallops.spots.select_threshold_from_decoys`).
     :param false_match_rate_criterion: For the "decoy" method, "local" or "overall"
         (see :func:`~scallops.spots.select_threshold_from_decoys`).
+    :param decoy_threshold_reads: For the "decoy" method with `n_mismatches`:
+        "corrected" (default) chooses the threshold from the reads after mismatch
+        correction, "exact" from exact library matches only (as without correction);
+        reads corrected to the library are kept above the threshold either way.  The
+        estimated false match rates recorded are then those of the exact matches.
+    :param mismatch_method: With `n_mismatches`, "hamming" (default) corrects calls
+        with :func:`~scallops.reads.correct_mismatches`; "likelihood" (mixture
+        decoder only, `n_mismatches` 1 or 2) decodes them against the library and decoys by the posteriors
+        of their bases (``library_mismatches`` in
+        :func:`~scallops.reads.decode_mixture`), and chooses the decoy threshold from
+        exact matches.  ``false_match_rate`` in the metadata is then that of the
+        exact matches kept; ``false_match_rate_corrected`` estimates the reads
+        decoded to the library from those decoded to its decoys, and
+        ``false_match_rate_kept`` all library matches kept.
+    :param hotspot_factor: With "likelihood", drop decoded reads of barcodes
+        (library or decoys) that collect more than this many times the decoded reads
+        their exact matches predict (see :func:`_hotspot_barcodes`); ``None`` or 0
+        keeps them.  Such barcodes sit near a recurring junk read.  The reads table keeps
+        all reads, with a ``hotspot`` column.
+    :param likelihood_decoys: With "likelihood", the decoys added to decoding:
+        "far" (default; :func:`~scallops.spots._default_decoys`), further than
+        `n_mismatches` from every library barcode; "spaced"
+        (:func:`~scallops.spots._spaced_decoys`), with as many library barcodes near
+        them as library barcodes have, which estimate the false share of decoded
+        reads more closely but take more reads from the library; or precomputed
+        decoys, as a file (see :func:`_read_decoys`) or a sequence of barcodes.
+    :param likelihood_estimation_decoys: With "likelihood", decoys added to decoding
+        to estimate the false share of decoded reads, in place of
+        `likelihood_decoys` (which then only compete in decoding): "spaced", a fixed
+        random quarter of :func:`~scallops.spots._spaced_decoys` (see
+        :func:`_estimation_decoys`), a file or a sequence of barcodes.  ``None``
+        (default): `likelihood_decoys` estimate it.
     """
+    # checked before the spots are gathered and the model fit
+    if mismatch_method == "likelihood":
+        _check_likelihood_options(decoder, n_mismatches)
+    _check_hotspot_factor(hotspot_factor, "hotspot_factor")
 
     if not force:
         # outputs are written together, so skip only if all of them are complete
@@ -1229,19 +1284,94 @@ def reads_pipeline(
         }
         if decoder == "max" and any(sum(bits) == 0 for _, bits in encoding):
             custom_metadata["scallops"]["dark_base_threshold"] = dark_base_threshold
+    if decoder == "mixture" and mixture_kwargs:
+        custom_metadata["scallops"]["mixture_fit"] = {
+            k: list(v) if isinstance(v, tuple) else v for k, v in mixture_kwargs.items()
+        }
+    likelihood = mismatch_method == "likelihood"
+    # the fit settings used, after "auto" and "search" are resolved
+    fit_info: dict[str, Any] = {}
+    decode_kwargs = (
+        dict(mixture_kwargs or {}, fit_info=fit_info) if decoder == "mixture" else None
+    )
+    if likelihood:
+        assert n_mismatches is not None  # likelihood needs n_mismatches
+        # only the barcodes reads can be decoded to (decode_mixture drops the
+        # others); decoys built from others would be the wrong length or bases, and
+        # both would skew the false match rates estimated from the decoys
+        library = _decodable_library(
+            df_barcode["barcode"],
+            (
+                [base for base, _ in encoding]
+                if encoding is not None
+                else list(bases_array_reads.coords["c"].values)
+            ),
+            len(iss_cycles),
+        )
+        likelihood_library = library
+        # as many decoys as library barcodes, spaced like the library, so that they
+        # collect decoded reads as library barcodes do; reads decoded to them are
+        # false matches.  The far more numerous decoys used to choose the threshold
+        # from exact matches would each collect fewer reads, and crowd out library
+        # candidates.
+        likelihood_decoys_array, decoys_name = _likelihood_decoys(
+            likelihood_decoys, library, n_mismatches, barcode_column
+        )
+        custom_metadata["scallops"]["n_library_decoys"] = len(likelihood_decoys_array)
+        custom_metadata["scallops"]["library_decoys"] = decoys_name
+        # the decoys whose decoded reads estimate the false share of decoded reads
+        rate_decoys = decode_decoys = likelihood_decoys_array
+        if likelihood_estimation_decoys is not None:
+            estimation = _estimation_decoys(
+                likelihood_estimation_decoys, library, barcode_column
+            )
+            if estimation is not None:
+                rate_decoys, estimation_name = estimation
+                # the decoding decoys only compete; none doubles as an estimation decoy
+                likelihood_decoys_array = likelihood_decoys_array[
+                    ~np.isin(likelihood_decoys_array, rate_decoys)
+                ]
+                decode_decoys = np.concatenate([likelihood_decoys_array, rate_decoys])
+                custom_metadata["scallops"].update(
+                    n_library_decoys=len(likelihood_decoys_array),
+                    library_estimation_decoys=estimation_name,
+                    n_library_estimation_decoys=len(rate_decoys),
+                )
+                logger.info(
+                    f"Estimating the false share of decoded reads from "
+                    f"{len(rate_decoys):,} decoys ({estimation_name}), decoded with "
+                    f"{len(likelihood_decoys_array):,} more ({decoys_name})."
+                )
+        decode_kwargs = dict(
+            decode_kwargs or {},
+            library_mismatches=n_mismatches,
+            library_decoys=decode_decoys,
+        )
+        custom_metadata["scallops"]["mismatch_method"] = "likelihood"
+        decoy_threshold_reads = "exact"
     df_reads = _decode_reads(
         bases_array_reads,
         barcodes=df_barcode,
         decoder=decoder,
         encoding=encoding,
         dark_base_threshold=dark_base_threshold,
+        mixture_kwargs=decode_kwargs,
     )
+    if fit_info:
+        custom_metadata["scallops"]["mixture_fit_used"] = fit_info
 
     df_reads_uncorrected = df_reads
+    if likelihood and "barcode_uncorrected" in df_reads.columns:
+        df_reads_uncorrected = df_reads.assign(
+            barcode=df_reads["barcode"].where(
+                df_reads["barcode_uncorrected"].isna(), df_reads["barcode_uncorrected"]
+            )
+        )
     # passed to both correct_mismatches and thresholds_from_decoys, so the decoy
     # estimate sees the same library matches as the reads the threshold filters
     delta_mismatches = 1
-    if n_mismatches is not None and n_mismatches > 0:
+    false_match_rate = np.nan  # of the exact matches kept, with the decoy threshold
+    if n_mismatches is not None and n_mismatches > 0 and not likelihood:
         df_reads = correct_mismatches(
             reads=df_reads,
             barcodes=df_barcode,
@@ -1272,10 +1402,15 @@ def reads_pipeline(
             )
         # decoy matches are needed, so don't filter by barcode_match
         decoy_query = [q for q in reads_to_labels_query if q != "barcode_match"]
+        # "exact": the threshold is chosen as without correction, and reads
+        # corrected to the library are kept above it as well
+        decoy_mismatches = (
+            0 if decoy_threshold_reads == "exact" else (n_mismatches or 0)
+        )
         peak_thresholds_lower_df = thresholds_from_decoys(
             df_reads_uncorrected.query(" & ".join(decoy_query))[["barcode", "peak"]],
             barcodes=df_barcode["barcode"],
-            n_mismatches=n_mismatches or 0,
+            n_mismatches=decoy_mismatches,
             delta_mismatches=delta_mismatches,
         )
         selected = select_threshold_from_decoys(
@@ -1291,6 +1426,13 @@ def reads_pipeline(
             false_match_rate_criterion
         )
         custom_metadata["scallops"]["max_false_match_rate"] = max_false_match_rate
+        if n_mismatches:
+            custom_metadata["scallops"]["decoy_threshold_reads"] = decoy_threshold_reads
+            if decoy_threshold_reads == "exact":
+                logger.info(
+                    "Choosing the peak threshold from exact library matches; the false "
+                    "match rates below are theirs, not those of corrected reads."
+                )
         peak_thresholds_lower_df.to_parquet(
             f"{output_dir}spots{file_separator}{image_key}-peak-labels.parquet",
             index=False,
@@ -1301,7 +1443,8 @@ def reads_pipeline(
         false_match_rate = kept["false_match_rate"]
         if not np.isnan(false_match_rate):
             custom_metadata["scallops"]["false_match_rate"] = false_match_rate
-            logger.info(f"Estimated false match rate: {false_match_rate:.2%}.")
+            which = " of the exact library matches kept" if likelihood else ""
+            logger.info(f"Estimated false match rate{which}: {false_match_rate:.2%}.")
         rate_below = kept["false_match_rate_below"]
         if not np.isnan(rate_below):
             custom_metadata["scallops"]["false_match_rate_below"] = rate_below
@@ -1343,6 +1486,71 @@ def reads_pipeline(
         reads_to_labels_query.append(f"peak>{threshold_peaks}")
     elif isinstance(threshold_peaks, str) and threshold_peaks != "none":
         reads_to_labels_query.append(threshold_peaks)
+    if likelihood:
+        # reads decoded to the library are estimated from those decoded to its
+        # decoys, under any peak threshold; false_match_rate (decoy threshold only)
+        # covers the exact matches
+        kept_query = [q for q in reads_to_labels_query if q != "barcode_match"]
+        kept_reads = df_reads.query(" & ".join(kept_query))[
+            ["barcode", "barcode_uncorrected"]
+        ]
+        if isinstance(kept_reads, dd.DataFrame):
+            kept_reads = kept_reads.compute()
+        if hotspot_factor:
+            hot, counts = _hotspots(kept_reads, likelihood_library, hotspot_factor)
+            n_decoded = counts.pop("n_decoded")
+            custom_metadata["scallops"].update(hotspot_factor=hotspot_factor, **counts)
+            logger.info(
+                f"Hotspots: {counts['n_hotspot_library']:,} library barcodes and "
+                f"{counts['n_hotspot_decoys']:,} decoys collect more than "
+                f"{hotspot_factor:g}x the decoded reads their exact matches predict; "
+                f"dropping their {counts['n_hotspot_reads']:,} decoded library reads "
+                f"({counts['n_hotspot_reads'] / max(n_decoded, 1):.1%} of decoded "
+                f"library reads) and {counts['n_hotspot_decoy_reads']:,} decoded decoy "
+                "reads."
+            )
+            assert n_mismatches is not None  # likelihood needs n_mismatches
+            near = _hot_decoys_near_abundant(
+                kept_reads, likelihood_library, hot, n_mismatches
+            )
+            custom_metadata["scallops"]["n_hotspot_decoys_near_abundant"] = len(near)
+            if near:
+                examples = ", ".join(
+                    f"{decoy} ({guide}, {n:,} exact reads)"
+                    for decoy, guide, n in near[:5]
+                )
+                logger.warning(
+                    f"{len(near):,} hotspot decoys are within {n_mismatches} mismatches "
+                    "of a library barcode abundant enough to explain their decoded "
+                    "reads, so they may hold its misreads rather than junk; dropping "
+                    "them lowers the estimated false match rate of decoded reads. "
+                    f"E.g. {examples}. Consider --hotspot-factor 0 or "
+                    "--likelihood-decoys far."
+                )
+            is_hot = kept_reads["barcode_uncorrected"].notna() & kept_reads[
+                "barcode"
+            ].astype(str).isin(hot)
+            df_reads = _mark_hotspots(df_reads, hot)
+            reads_to_labels_query.append("~hotspot")
+            kept_reads = kept_reads[~is_hot]
+        rates = _likelihood_false_match_rates(
+            kept_reads, likelihood_library, rate_decoys, false_match_rate
+        )
+        for key, value in rates.items():
+            if not (isinstance(value, float) and np.isnan(value)):  # not JSON
+                custom_metadata["scallops"][key] = value
+
+        def _rate(value: float) -> str:
+            return "n/a" if np.isnan(value) else f"{value:.2%}"
+
+        n_exact, n_corrected = rates["n_exact"], rates["n_corrected"]
+        logger.info(
+            "Estimated false match rates of the kept reads: exact library matches "
+            f"{_rate(false_match_rate)} ({n_exact:,} reads); decoded to the library "
+            f"{_rate(rates['false_match_rate_corrected'])} ({n_corrected:,} reads); "
+            f"all library matches {_rate(rates['false_match_rate_kept'])} "
+            f"({n_exact + n_corrected:,} reads)."
+        )
 
     df_labels = assign_barcodes_to_labels(
         df_reads.query(" & ".join(reads_to_labels_query))
@@ -1442,6 +1650,388 @@ def _resolve_threshold_peaks_method(
     return "quality" if decoder == "max" else "decoy"
 
 
+_LIKELIHOOD_DECOY_METHODS = ("far", "spaced")
+
+
+def _check_hotspot_factor(value: float | None, name: str = "--hotspot-factor") -> None:
+    """:raises ValueError: Unless `value` is None, 0 (keep hotspot reads) or a finite
+    number of at least 1 (below 1, barcodes with as many decoded reads as their exact
+    matches predict would be hotspots)."""
+    if value is not None and not (value == 0 or (np.isfinite(value) and value >= 1)):
+        raise ValueError(
+            f"{name} must be 0 (keep hotspot reads) or a number of at least 1, "
+            f"got {value}"
+        )
+
+
+def _read_decoys(path: str, barcode_column: str = "barcode") -> NDArray:
+    """Precomputed decoys from a file (a local path or any fsspec URL, such as
+    ``s3://``): a CSV with a `barcode_column` (or ``barcode``)
+    column, or a single column of barcodes without a header (one per line).
+
+    :raises ValueError: If the file is missing, has several columns and no barcode
+        column, or holds no barcodes.
+    """
+    fs, fs_path = fsspec.core.url_to_fs(path)
+    if not fs.exists(fs_path):
+        raise ValueError(
+            "likelihood decoys must be 'far', 'spaced' or a file of decoys; "
+            f"{path!r} is not a file"
+        )
+    df = pd.read_csv(path, dtype=str)
+    for column in dict.fromkeys((barcode_column, "barcode")):
+        if column in df.columns:
+            values = df[column]
+            break
+    else:
+        if df.shape[1] != 1:
+            raise ValueError(
+                f"{path}: no {barcode_column!r} column among {list(df.columns)}"
+            )
+        values = pd.read_csv(path, dtype=str, header=None).iloc[:, 0]
+    decoys = np.unique(values.dropna().astype(str).str.strip().to_numpy(dtype=object))
+    if len(decoys) == 0:
+        raise ValueError(f"{path}: no decoys")
+    return decoys
+
+
+def _check_decoys(decoys: NDArray, library: NDArray, source: str) -> NDArray:
+    """Precomputed decoys, checked against the decodable library: the same length,
+    made of the library's letters, and none a library barcode.
+
+    :raises ValueError: Otherwise, or if there are none.
+    """
+    decoys = np.unique(np.asarray(decoys, dtype=object).astype(str)).astype(object)
+    if len(decoys) == 0:
+        raise ValueError(f"{source}: no decoys")
+    length = len(library[0])
+    letters = set("".join(library))
+    bad = [d for d in decoys if len(d) != length or not set(d) <= letters]
+    if bad:
+        raise ValueError(
+            f"{source}: {len(bad):,} decoys are not {length} long or use letters "
+            f"outside the library's ({''.join(sorted(letters))}), e.g. {bad[0]!r}"
+        )
+    overlap = set(decoys) & set(library)
+    if overlap:
+        raise ValueError(
+            f"{source}: {len(overlap):,} decoys are library barcodes, "
+            f"e.g. {sorted(overlap)[0]!r}"
+        )
+    return decoys
+
+
+def _likelihood_decoys(
+    spec: str | Sequence[str],
+    library: NDArray,
+    n_mismatches: int,
+    barcode_column: str = "barcode",
+) -> tuple[NDArray, str]:
+    """The decoys for likelihood decoding, and how they were made (for the metadata).
+
+    :param spec: "far" (:func:`~scallops.spots._default_decoys`), "spaced"
+        (:func:`~scallops.spots._spaced_decoys`; far decoys, with a warning, if the
+        library leaves no room), a file of decoys (:func:`_read_decoys`) or a
+        sequence of decoys.  Precomputed decoys are checked with
+        :func:`_check_decoys`.
+    :param library: The decodable library barcodes.
+    :param n_mismatches: Mismatches decoded (for far decoys).
+    :param barcode_column: Barcode column of a CSV of decoys.
+    """
+    if isinstance(spec, str) and spec not in _LIKELIHOOD_DECOY_METHODS:
+        decoys = _check_decoys(_read_decoys(spec, barcode_column), library, spec)
+        logger.info(f"Likelihood decoding with {len(decoys):,} decoys from {spec}.")
+        return decoys, spec
+    if not isinstance(spec, str):
+        decoys = _check_decoys(spec, library, "likelihood_decoys")
+        return decoys, f"{len(decoys)} decoys given"
+    if spec == "spaced":
+        decoys = _spaced_decoys(library, 0)
+        if len(decoys):
+            return decoys, "_spaced_decoys(library, 0)"
+        logger.warning(
+            "No room for decoys spaced like the library; using decoys further than "
+            f"{n_mismatches} mismatches from every library barcode."
+        )
+    return (
+        _default_decoys(library, n_mismatches, 0),
+        f"_default_decoys(library, {n_mismatches}, 0)",
+    )
+
+
+_ESTIMATION_SPACED_FRACTION = 0.25
+
+
+def _estimation_decoys(
+    spec: str | Sequence[str], library: NDArray, barcode_column: str = "barcode"
+) -> tuple[NDArray, str] | None:
+    """Decoys that estimate the false share of decoded reads while other decoys
+    compete in decoding, and how they were made (for the metadata).
+
+    :param spec: "spaced": a fixed random quarter (seed 0) of
+        :func:`~scallops.spots._spaced_decoys`, which collect false calls as library
+        barcodes do but, being near library barcodes, also take some of their reads
+        (fewer of them take fewer); a file (:func:`_read_decoys`) or a sequence of
+        decoys, used as given.
+    :return: ``None``, with a warning, if the library leaves no room for spaced
+        decoys.
+    """
+    if isinstance(spec, str) and spec == "spaced":
+        decoys = _spaced_decoys(library, 0)
+        if len(decoys) == 0:
+            logger.warning(
+                "No room for decoys spaced like the library; the decoding decoys "
+                "estimate the false share of decoded reads."
+            )
+            return None
+        n = max(1, round(_ESTIMATION_SPACED_FRACTION * len(decoys)))
+        keep = np.sort(np.random.default_rng(0).permutation(len(decoys))[:n])
+        return (
+            decoys[keep],
+            f"_spaced_decoys(library, 0), {_ESTIMATION_SPACED_FRACTION:.0%} (seed 0)",
+        )
+    if isinstance(spec, str):
+        return _check_decoys(_read_decoys(spec, barcode_column), library, spec), spec
+    decoys = _check_decoys(spec, library, "likelihood_estimation_decoys")
+    return decoys, f"{len(decoys)} decoys given"
+
+
+def _value_or(value, default):
+    """`value` unless it is None (0 stays 0)."""
+    return default if value is None else value
+
+
+def _mark_hotspots(
+    reads: pd.DataFrame | dd.DataFrame, hot: set[str]
+) -> pd.DataFrame | dd.DataFrame:
+    """``reads`` with a ``hotspot`` column: decoded (``barcode_uncorrected`` set) to a
+    barcode in ``hot``.  Works on pandas and dask data frames."""
+    hot_list = sorted(hot)
+    return reads.assign(
+        hotspot=reads["barcode_uncorrected"].notnull()
+        & reads["barcode"].astype(str).isin(hot_list)
+    )
+
+
+def _hotspots(
+    reads: pd.DataFrame, library: Sequence[str], factor: float
+) -> tuple[set[str], dict[str, int]]:
+    """Hotspot barcodes (see :func:`_hotspot_barcodes`), and counts.
+
+    :return: The hotspots, library and decoy, and ``n_hotspot_library``,
+        ``n_hotspot_reads`` (decoded reads of library hotspots),
+        ``n_hotspot_decoys``, ``n_hotspot_decoy_reads`` (decoded reads of decoy
+        hotspots) and ``n_decoded`` (decoded library reads).
+    """
+    hot = _hotspot_barcodes(reads, library, factor)
+    library_set = set(library)
+    hot_library = {b for b in hot if b in library_set}
+    corrected = reads["barcode_uncorrected"].notna()
+    barcode = reads["barcode"].astype(str)
+    counts = dict(
+        n_hotspot_library=len(hot_library),
+        n_hotspot_reads=int((corrected & barcode.isin(hot_library)).sum()),
+        n_hotspot_decoys=len(hot) - len(hot_library),
+        n_hotspot_decoy_reads=int((corrected & barcode.isin(hot - hot_library)).sum()),
+        n_decoded=int((corrected & barcode.isin(library_set)).sum()),
+    )
+    return hot, counts
+
+
+def _hot_decoys_near_abundant(
+    reads: pd.DataFrame,
+    library: Sequence[str],
+    hot: set[str],
+    n_mismatches: int,
+) -> list[tuple[str, str, int]]:
+    """Hotspot decoys next to a library barcode abundant enough to explain them.
+
+    :func:`_hotspot_barcodes` assumes hotspots come from junk reads; a decoy next to
+    an abundant guide may instead collect that guide's misreads, and dropping it
+    biases the decoy estimate low.  A decoy is flagged if a library barcode within
+    ``n_mismatches`` is expected to have at least as many decoded reads (its exact
+    matches times the well's ratio of decoded to exact library reads) as the decoy
+    has.
+
+    :param reads: The kept reads, with ``barcode`` and ``barcode_uncorrected``.
+    :param library: Library barcodes.
+    :param hot: Hotspot barcodes, library and decoy.
+    :param n_mismatches: Decoding distance.
+    :return: ``(decoy, most abundant such guide, its exact reads)``, most abundant
+        guide first.
+    """
+    library = np.unique(np.asarray(library, dtype=str))
+    library_set = set(library)
+    decoys = sorted(b for b in hot if b not in library_set)
+    if not decoys:
+        return []
+    barcode = reads["barcode"].astype(str)
+    corrected = reads["barcode_uncorrected"].notna()
+    exact = barcode[~corrected].value_counts().reindex(library, fill_value=0).to_numpy()
+    n_exact = int(exact.sum())
+    if n_exact == 0:
+        return []
+    ratio = int((corrected & barcode.isin(library_set)).sum()) / n_exact
+    decoded = barcode[corrected].value_counts()
+    length = len(library[0])
+    decoys = [d for d in decoys if len(d) == length]
+    if not decoys:
+        return []
+    n_decoded = np.array([decoded.get(d, 0) for d in decoys])
+    # only guides that could explain the least-decoded hot decoy are candidates
+    candidates = ratio * exact >= max(int(n_decoded.min()), 1)
+    if not candidates.any():
+        return []
+    guides, counts = library[candidates], exact[candidates]
+    encoded_guides = _encode_barcodes(guides)
+    near = []
+    # one decoy at a time: memory stays at one row of guides
+    for decoy, encoded, n in zip(decoys, _encode_barcodes(decoys), n_decoded):
+        distance = (encoded_guides != encoded).sum(-1)
+        within = np.nonzero((distance <= n_mismatches) & (ratio * counts >= n))[0]
+        if len(within):
+            j = within[np.argmax(counts[within])]
+            near.append((decoy, str(guides[j]), int(counts[j])))
+    return sorted(near, key=lambda t: -t[2])
+
+
+def _hotspot_barcodes(
+    reads: pd.DataFrame,
+    library: Sequence[str],
+    factor: float,
+    min_reads: int = 20,
+) -> set[str]:
+    """Barcodes that collect far more decoded reads than their exact matches predict.
+
+    A recurring junk read (e.g. from debris or a systematic artefact) is decoded to
+    whichever candidate is nearest, library barcode or decoy, which then collects
+    many decoded reads but few exact matches.  A barcode's expected decoded reads are
+    its exact matches times the well's ratio of decoded to exact library reads; it is
+    a hotspot if it has more than ``max(min_reads, factor * (expected + 1))``
+    decoded reads.  Decoys have no true reads, so their exact matches would give them
+    a far lower limit than library barcodes, whose true reads hide the same junk:
+    dropping decoy reads more readily than library reads would bias the decoy
+    estimate of the remaining decoded reads low.  A decoy's exact matches are
+    therefore taken to be at least the median library barcode's, so a decoy is a
+    hotspot only where a typical library barcode with as many decoded reads would
+    be, and the estimate stays fair as long as hotspots come from junk reads.
+    Misreads of an abundant guide may still put a neighbouring decoy over the limit;
+    :func:`_hot_decoys_near_abundant` finds such decoys, and the CLI warns of them.
+
+    :param reads: The kept reads, with ``barcode`` and ``barcode_uncorrected`` (set
+        where decoding changed the call).
+    :param library: Library barcodes.
+    :param factor: How many times the expected decoded reads make a hotspot.
+    :param min_reads: Fewest decoded reads for a hotspot.
+    :return: The hotspot barcodes.
+    """
+    barcode = reads["barcode"].astype(str)
+    corrected = reads["barcode_uncorrected"].notna()
+    library_set = set(library)
+    in_library = barcode.isin(library_set)
+    n_exact = int((~corrected & in_library).sum())
+    if n_exact == 0:
+        return set()
+    ratio = int((corrected & in_library).sum()) / n_exact
+    exact_counts = barcode[~corrected].value_counts()
+    library_median = float(
+        exact_counts.reindex(sorted(library_set), fill_value=0).median()
+    )
+    decoded = barcode[corrected].value_counts()
+    exact = exact_counts.reindex(decoded.index, fill_value=0).astype(float)
+    is_decoy = ~decoded.index.isin(library_set)
+    exact[is_decoy] = np.maximum(exact[is_decoy], library_median)
+    limit = np.maximum(min_reads, factor * (ratio * exact + 1))
+    return set(decoded.index[decoded.to_numpy() > limit.to_numpy()])
+
+
+def _likelihood_false_match_rates(
+    reads: pd.DataFrame,
+    library: Sequence[str],
+    decoys: Sequence[str],
+    false_match_rate: float,
+) -> dict[str, Any]:
+    """False match rates of the reads kept after likelihood decoding.
+
+    The decoys added to decoding are as many as and spaced like the library, so a
+    read decoded to a library barcode is about as likely to be false as one decoded
+    to a decoy is: the false share of the reads decoded to the library is estimated
+    as the reads decoded to decoys (scaled by library over decoy barcodes) over
+    those decoded to the library.  Combined with ``false_match_rate``, the
+    estimate for exact library matches, it gives the rate of all library matches
+    kept.
+
+    :param reads: The kept reads (above the peak threshold), with ``barcode`` and
+        ``barcode_uncorrected`` (set where decoding changed the call).
+    :param library: Library barcodes decoded to.
+    :param decoys: Decoys decoded to.
+    :param false_match_rate: Estimated false match rate of the exact library
+        matches among ``reads``.
+    :return: ``n_exact`` (exact library matches), ``n_corrected`` (reads decoded
+        to the library), ``n_corrected_decoy``
+        (reads decoded to decoys), ``false_match_rate_corrected`` and
+        ``false_match_rate_kept`` (NaN without reads to estimate them).
+    """
+    library_set, decoy_set = set(library), set(decoys)
+    barcode = reads["barcode"].astype(str)
+    changed = reads["barcode_uncorrected"].notna()
+    n_exact = int((~changed & barcode.isin(library_set)).sum())
+    n_lib = int((changed & barcode.isin(library_set)).sum())
+    n_decoy = int((changed & barcode.isin(decoy_set)).sum())
+    # without decoys there is no estimate for reads decoded to the library
+    if decoy_set:
+        false_corrected = len(library_set) / len(decoy_set) * n_decoy
+    else:
+        false_corrected = np.nan if n_lib else 0.0
+    rate_corrected = (
+        min(false_corrected / n_lib, 1.0) if n_lib and decoy_set else np.nan
+    )
+    false_exact = (
+        false_match_rate * n_exact if n_exact and not np.isnan(false_match_rate) else 0
+    )
+    n_kept = n_exact + n_lib
+    rate_kept = (
+        min((false_exact + false_corrected) / n_kept, 1.0)
+        if n_kept
+        and not (n_exact and np.isnan(false_match_rate))
+        and not (n_lib and not decoy_set)
+        else np.nan
+    )
+    return dict(
+        n_exact=n_exact,
+        n_corrected=n_lib,
+        n_corrected_decoy=n_decoy,
+        false_match_rate_corrected=float(rate_corrected),
+        false_match_rate_kept=float(rate_kept),
+    )
+
+
+def _check_likelihood_options(decoder: str, n_mismatches: int | None) -> None:
+    """Check the options ``--mismatch-method likelihood`` needs.
+
+    :raises ValueError: Unless ``decoder`` is "mixture" and ``n_mismatches`` 1 or 2.
+    """
+    if decoder != "mixture":
+        raise ValueError("--mismatch-method likelihood needs --decoder mixture")
+    if n_mismatches not in (1, 2):
+        raise ValueError("--mismatch-method likelihood needs --mismatches 1 or 2")
+
+
+def _decodable_library(
+    barcodes: Sequence[str], labels: Sequence[str], n_cycles: int
+) -> NDArray:
+    """The unique barcodes likelihood decoding can decode reads to: ``n_cycles``
+    long and made of ``labels`` (ignoring case, as in
+    :func:`scallops.reads.decode_mixture`)."""
+    fold, to_label = _label_lookup(labels)
+    library = np.unique(np.asarray(barcodes, dtype=object).astype(str))
+    keep = [
+        len(b) == n_cycles and set(b.upper() if fold else b) <= to_label.keys()
+        for b in library
+    ]
+    return library[np.asarray(keep, dtype=bool)].astype(object)
+
+
 def _check_decoy_options(arguments: argparse.Namespace) -> None:
     """Validate the decoy options when the decoy method is used, and warn when they are
     given but it is not.
@@ -1471,9 +2061,203 @@ def _check_decoy_options(arguments: argparse.Namespace) -> None:
             f"{' and '.join(ignored)} only apply with --threshold-peaks auto "
             "--threshold-peaks-method decoy; ignored."
         )
+    reads = getattr(arguments, "decoy_threshold_reads", None)
+    if reads is not None and not (decoy_auto and getattr(arguments, "n_mismatches", 0)):
+        logger.warning(
+            "--decoy-threshold-reads only applies with --mismatches and "
+            "--threshold-peaks auto --threshold-peaks-method decoy; ignored."
+        )
+    mismatch_method = getattr(arguments, "mismatch_method", None)
+    if mismatch_method == "likelihood":
+        _check_likelihood_options(
+            arguments.decoder, getattr(arguments, "n_mismatches", None)
+        )
+        if reads == "corrected":
+            logger.warning(
+                "--mismatch-method likelihood chooses the decoy threshold from exact "
+                "matches; --decoy-threshold-reads corrected is ignored."
+            )
+    if mismatch_method is not None and not getattr(arguments, "n_mismatches", None):
+        logger.warning(
+            f"--mismatch-method {mismatch_method} only applies with --mismatches; "
+            "ignored."
+        )
+    likelihood = mismatch_method == "likelihood" and getattr(
+        arguments, "n_mismatches", None
+    )
+    # invalid values are errors whether or not the option applies
+    _check_hotspot_factor(getattr(arguments, "hotspot_factor", None))
+    if getattr(arguments, "hotspot_factor", None) is not None and not likelihood:
+        logger.warning(
+            "--hotspot-factor only applies with --mismatches and "
+            "--mismatch-method likelihood; ignored."
+        )
+    decoys = getattr(arguments, "likelihood_decoys", None)
+    if decoys is not None and not likelihood:
+        logger.warning(
+            "--likelihood-decoys only applies with --mismatches and "
+            "--mismatch-method likelihood; ignored."
+        )
+    elif decoys is not None and decoys not in _LIKELIHOOD_DECOY_METHODS:
+        fs, fs_path = fsspec.core.url_to_fs(decoys)
+        if not fs.exists(fs_path):
+            raise ValueError(
+                "--likelihood-decoys must be far, spaced or a file of decoys; "
+                f"{decoys!r} is not a file"
+            )
+    estimation = getattr(arguments, "likelihood_estimation_decoys", None)
+    if estimation is not None and not likelihood:
+        logger.warning(
+            "--likelihood-estimation-decoys only applies with --mismatches and "
+            "--mismatch-method likelihood; ignored."
+        )
+    elif estimation is not None and estimation != "spaced":
+        fs, fs_path = fsspec.core.url_to_fs(estimation)
+        if not fs.exists(fs_path):
+            raise ValueError(
+                "--likelihood-estimation-decoys must be spaced or a file of decoys; "
+                f"{estimation!r} is not a file"
+            )
     rate = arguments.max_false_match_rate
     if decoy_auto and rate is not None and not 0 < rate <= 1:
         raise ValueError(f"--max-false-match-rate must be in (0, 1], got {rate}")
+
+
+def _check_ignored_options(
+    arguments: argparse.Namespace,
+    crosstalk_method: Literal["median", "li_and_speed", "none"],
+) -> None:
+    """Warn about options given that the decoder and settings make no use of:
+    ``--dark-base-threshold`` (``--decoder max`` with an encoding that has a base
+    firing no channel), and the crosstalk tuning options when crosstalk correction
+    is off (``--crosstalk-correction-method none``, the default with
+    ``--decoder mixture``, or an encoding with bases that fire several channels).
+
+    :param arguments: Parsed ``pooled-sbs reads`` arguments.
+    :param crosstalk_method: The crosstalk correction method in effect.
+    """
+    encoding = getattr(arguments, "encoding", None)
+    dark_base = encoding is not None and any(sum(bits) == 0 for _, bits in encoding)
+    if getattr(arguments, "dark_base_threshold", None) is not None and not (
+        arguments.decoder == "max" and dark_base
+    ):
+        logger.warning(
+            "--dark-base-threshold only applies with --decoder max and an --encoding "
+            "with a base that fires no channel; ignored."
+        )
+    several = encoding is not None and any(sum(bits) > 1 for _, bits in encoding)
+    if crosstalk_method != "none" and not several:
+        return
+    given = [
+        option
+        for option, value in [
+            (
+                "--threshold-peaks-crosstalk",
+                getattr(arguments, "threshold_peaks_crosstalk", None),
+            ),
+            (
+                "--crosstalk-correction-by-t",
+                getattr(arguments, "crosstalk_correction_by_t", False) or None,
+            ),
+            ("--crosstalk-nreads", getattr(arguments, "crosstalk_nreads", None)),
+            (
+                "--crosstalk-min-unique-bases",
+                getattr(arguments, "crosstalk_min_unique_bases", None),
+            ),
+        ]
+        if value is not None
+    ]
+    if not given:
+        return
+    if several:
+        why = "the encoding has bases that fire several channels"
+    elif getattr(arguments, "crosstalk_correction_method", None) is None:
+        why = "the default with --decoder mixture"
+    else:
+        why = "--crosstalk-correction-method none"
+    logger.warning(
+        f"{', '.join(given)} only apply with crosstalk correction, which is off "
+        f"({why}); ignored."
+    )
+
+
+# --mixture-* option -> decode_mixture keyword
+_MIXTURE_OPTIONS = {
+    "mixture_fit_reads": "n_reads",
+    "mixture_fit_peak_quantile": "fit_peak_quantile",
+    "mixture_phasing": "phasing",
+    "mixture_base_prior": "base_prior",
+    "mixture_use_whitelist": "use_whitelist",
+    "mixture_cycle_states": "cycle_states",
+    "mixture_restarts": "n_restarts",
+    "mixture_seed": "seed",
+}
+# options given only as their off switch
+_MIXTURE_FLAGS = {
+    "mixture_use_whitelist": "--no-mixture-use-whitelist",
+    "mixture_cycle_states": "--no-mixture-cycle-states",
+}
+
+
+def _crosstalk_method(
+    arguments: argparse.Namespace,
+) -> Literal["median", "li_and_speed", "none"]:
+    """``--crosstalk-correction-method``, defaulting to "none" for the mixture decoder
+    (whose model estimates and absorbs crosstalk itself) and "median" otherwise."""
+    method = getattr(arguments, "crosstalk_correction_method", None)
+    if method is not None:
+        if arguments.decoder == "mixture" and method != "none":
+            logger.info(
+                f"--crosstalk-correction-method {method} with --decoder mixture: the "
+                "model also estimates crosstalk on the corrected spots."
+            )
+        return cast(Literal["median", "li_and_speed", "none"], method)
+    return "none" if arguments.decoder == "mixture" else "median"
+
+
+def _mixture_kwargs(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Keywords for :func:`~scallops.reads.decode_mixture` from the ``--mixture-*``
+    options that were given, with ``fit_peak_quantile="auto"`` and
+    ``phasing="search"`` unless ``--mixture-fit-peak-quantile`` or
+    ``--mixture-phasing`` is given; empty (with a warning if options were
+    given) unless ``--decoder mixture``.
+
+    :param arguments: Parsed ``pooled-sbs reads`` arguments.
+    :raises ValueError: If a count option is not positive.
+    """
+    kwargs = {
+        key: getattr(arguments, option)
+        for option, key in _MIXTURE_OPTIONS.items()
+        if getattr(arguments, option, None) is not None
+    }
+    if arguments.decoder != "mixture":
+        if not kwargs:
+            return {}
+        given = ", ".join(
+            _MIXTURE_FLAGS.get(o, "--" + o.replace("_", "-"))
+            for o, k in _MIXTURE_OPTIONS.items()
+            if k in kwargs
+        )
+        logger.warning(f"{given} only apply with --decoder mixture; ignored.")
+        return {}
+    for key in ("n_reads", "n_restarts"):
+        if key in kwargs and kwargs[key] < 1:
+            raise ValueError(f"{key} must be at least 1, got {kwargs[key]}")
+    # decode_mixture's defaults with barcodes, which the CLI always has; set here
+    # too so that they are recorded in the output metadata
+    for key, value in MIXTURE_BARCODE_DEFAULTS.items():
+        kwargs.setdefault(key, value)
+    kwargs.setdefault(
+        "use_whitelist",
+        inspect.signature(decode_mixture).parameters["use_whitelist"].default,
+    )
+    # per-cycle states are on by default with the whitelist refit (decode_mixture)
+    kwargs.setdefault("cycle_states", bool(kwargs["use_whitelist"]))
+    if kwargs["fit_peak_quantile"] == "none":
+        kwargs["fit_peak_quantile"] = None
+    if kwargs["phasing"] == "none":
+        kwargs["phasing"] = None
+    return kwargs
 
 
 def reads_main(arguments: argparse.Namespace):
@@ -1509,7 +2293,11 @@ def reads_main(arguments: argparse.Namespace):
     """
     no_version = arguments.no_version
     threshold_peaks = arguments.threshold_peaks
-    threshold_peaks_crosstalk_correction = arguments.threshold_peaks_crosstalk
+    threshold_peaks_crosstalk_correction = (
+        arguments.threshold_peaks_crosstalk
+        if arguments.threshold_peaks_crosstalk is not None
+        else "auto"
+    )
     if threshold_peaks is not None:
         try:
             threshold_peaks = float(threshold_peaks)
@@ -1545,14 +2333,18 @@ def reads_main(arguments: argparse.Namespace):
     label_name = arguments.label_name
     labels_only = not arguments.all_labels
     n_mismatches = arguments.n_mismatches
-    crosstalk_n_reads = arguments.crosstalk_nreads
+    crosstalk_n_reads = (
+        arguments.crosstalk_nreads if arguments.crosstalk_nreads is not None else 500000
+    )
 
     bases = list(arguments.bases)
     _check_decoy_options(arguments)
+    mixture_kwargs = _mixture_kwargs(arguments)
     encoding = arguments.encoding
     if encoding is not None:
         _validate_encoding(encoding, n_channels=len(bases), decoder=arguments.decoder)
-    crosstalk_correction_method = arguments.crosstalk_correction_method
+    crosstalk_correction_method = _crosstalk_method(arguments)
+    _check_ignored_options(arguments, crosstalk_correction_method)
     force = arguments.force
     crosstalk_correction_method_args: dict[str, Any] = dict()
 
@@ -1607,12 +2399,29 @@ def reads_main(arguments: argparse.Namespace):
                 read_filter=read_filter,
                 crosstalk_n_reads=crosstalk_n_reads,
                 read_chunk_size=arguments.read_chunk_size,
-                crosstalk_min_unique_bases=arguments.crosstalk_min_unique_bases,
+                crosstalk_min_unique_bases=arguments.crosstalk_min_unique_bases
+                if arguments.crosstalk_min_unique_bases is not None
+                else 1,
                 decoder=arguments.decoder,
                 encoding=encoding,
-                dark_base_threshold=arguments.dark_base_threshold,
+                dark_base_threshold=arguments.dark_base_threshold
+                if arguments.dark_base_threshold is not None
+                else 0.2,
+                mixture_kwargs=mixture_kwargs,
                 threshold_peaks_method=arguments.threshold_peaks_method,
                 max_false_match_rate=arguments.max_false_match_rate,
                 false_match_rate_criterion=arguments.false_match_rate_criterion
                 or "local",
+                decoy_threshold_reads=getattr(arguments, "decoy_threshold_reads", None)
+                or "corrected",
+                mismatch_method=getattr(arguments, "mismatch_method", None)
+                or "hamming",
+                likelihood_decoys=getattr(arguments, "likelihood_decoys", None)
+                or "far",
+                hotspot_factor=_value_or(
+                    getattr(arguments, "hotspot_factor", None), 10.0
+                ),
+                likelihood_estimation_decoys=getattr(
+                    arguments, "likelihood_estimation_decoys", None
+                ),
             )

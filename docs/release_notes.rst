@@ -4,27 +4,15 @@ Release Notes
 
 * Unreleased
     * ``scallops pooled-sbs reads`` has a ``--decoder`` option to choose the base caller:
-      ``max`` (default, as before; ``decode_max``), ``mixture`` (``decode_mixture``),
-      ``polar`` (``decode_polar``), or ``se`` (``decode_se``).
+      ``max`` (default, as before; ``decode_max``) and ``mixture`` (``decode_mixture``).
       ``--encoding`` gives the channels each base fires, one bit per channel, so the
       command can decode 2-color data (``--encoding A=11 C=10 T=01 G=00``) and data with
       a base that fires no channel, such as 3-color NIS-seq
       (``--encoding A=100 T=010 C=001 G=000``). Bases that fire several channels need
-      ``--decoder mixture`` or ``se``, or ``polar`` with 2 channels only, and turn off
-      crosstalk correction. With
-      ``--decoder max``, a cycle is called as the base that fires no channel when every
-      channel is below ``--dark-base-threshold`` (default 0.2) times the spot's maximum
-      intensity.
-    * ``scallops pooled-sbs reads`` has a ``--threshold-peaks-method`` option to choose how
-      ``--threshold-peaks auto`` picks the peak threshold: ``quality`` (as before) maximizes
-      F1 against reads with high quality scores, and ``decoy`` uses the estimated rate of
-      chance matches to the barcode library, measured with decoy barcodes. The default is
-      ``quality`` for ``--decoder max`` and ``decoy`` for ``mixture``, ``se``, and
-      ``polar``, whose quality scores are capped at Q60. ``--false-match-rate-criterion`` (``local``,
-      the default, or ``overall``) and ``--max-false-match-rate`` (default 0.05 for
-      ``local``, 0.01 for ``overall``) control the decoy threshold. The same method is
-      available as ``scallops.spots.thresholds_from_decoys`` and
-      ``scallops.spots.select_threshold_from_decoys``.
+      ``--decoder mixture``.
+    * ``scallops pooled-sbs spot-detect`` with several ``--sigma-log`` values reports each
+      spot once. Peaks are still found at each sigma, but peaks at different sigmas within 1
+      pixel of each other are merged, keeping the one with the largest ``peak`` value.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
       ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted

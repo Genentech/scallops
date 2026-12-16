@@ -1,10 +1,12 @@
 import glob
+import json
 import os
 import shutil
 import subprocess
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from scallops import Experiment
@@ -237,10 +239,19 @@ def test_spot_detect_multi_sigma(tmp_path):
     df1 = pd.read_parquet(str(tmp_path / "reads1" / "reads" / "A1-102.parquet"))
     df2 = pd.read_parquet(str(tmp_path / "reads2" / "reads" / "A1-102.parquet"))
     df3 = pd.read_parquet(str(tmp_path / "reads1-2" / "reads" / "A1-102.parquet"))
+    # with several sigmas, each spot is found once, at its best sigma
+    assert not df3.duplicated(["y", "x"]).any()
+    assert set(df3["sigma"]) == {1.0, 2.0}
+    assert len(df3) < len(df1) + len(df2)
+    # each read is called as at the same position in the run with only its sigma
     df1_2 = pd.concat((df1, df2))
-    pd.testing.assert_frame_equal(
-        df1_2.reset_index(drop=True), df3.reset_index(drop=True)[df1_2.columns]
-    )
+    merged = df3.merge(df1_2, on=["y", "x", "sigma"], suffixes=("", "_single"))
+    assert len(merged) == len(df3)
+    for c in ["label", "barcode", "barcode_match"]:
+        pd.testing.assert_series_equal(
+            merged[c], merged[f"{c}_single"], check_names=False
+        )
+    np.testing.assert_allclose(np.stack(merged["Q"]), np.stack(merged["Q_single"]))
 
 
 @pytest.mark.cli_spot
@@ -443,6 +454,17 @@ def test_reads_nuclei_labels(tmp_path):
         assert len(out) == len(reads_max)
         assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
         assert out["barcode_match"].any()
+        if decoder == "mixture":
+            part = sorted(
+                glob.glob(os.path.join(reads_decoder, "reads", "**", "*.parquet"))
+                + glob.glob(os.path.join(reads_decoder, "reads", "*.parquet"))
+            )
+            part = [f for f in part if os.path.isfile(f)]
+            meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+            # the settings the fit used ("auto" and "search" resolved)
+            used = meta["mixture_fit_used"]
+            assert isinstance(used["fit_peak_quantile"], float)
+            assert "phasing_multiplier" in used
 
     # drop the C channel and call C as the base that fires no channel
     spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
@@ -550,6 +572,65 @@ def test_reads_nuclei_labels(tmp_path):
         assert len(out) == len(reads_max)
         assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
         assert out["barcode_match"].any()
+        if decoder == "mixture":
+            part = sorted(
+                glob.glob(os.path.join(reads_decoder, "reads", "**", "*.parquet"))
+                + glob.glob(os.path.join(reads_decoder, "reads", "*.parquet"))
+            )
+            part = [f for f in part if os.path.isfile(f)]
+            meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+            # the settings the fit used ("auto" and "search" resolved)
+            used = meta["mixture_fit_used"]
+            assert isinstance(used["fit_peak_quantile"], float)
+            assert "phasing_multiplier" in used
+
+    # likelihood decoding with a decoy threshold records the false match rates of
+    # the decoded reads and of all library matches kept, not only exact matches
+    reads_likelihood = str(tmp_path / "reads-likelihood")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_likelihood,
+            "--threshold-peaks",
+            "auto",
+            "--threshold-peaks-method",
+            "decoy",
+            "--decoder",
+            "mixture",
+            "--mismatches",
+            "1",
+            "--mismatch-method",
+            "likelihood",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    part = sorted(
+        glob.glob(os.path.join(reads_likelihood, "reads", "**", "*.parquet"))
+        + glob.glob(os.path.join(reads_likelihood, "reads", "*.parquet"))
+    )
+    part = [f for f in part if os.path.isfile(f)]
+    meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+    assert meta["mismatch_method"] == "likelihood"
+    assert meta["library_decoys"] == "_default_decoys(library, 1, 0)"
+    assert meta["hotspot_factor"] == 10
+    assert meta["n_exact"] >= 0
+    assert meta["n_corrected"] >= 0 and meta["n_corrected_decoy"] >= 0
+    if meta["n_corrected"]:
+        assert 0 <= meta["false_match_rate_corrected"] <= 1
+    if "false_match_rate_kept" in meta:
+        assert 0 <= meta["false_match_rate_kept"] <= 1
 
     # drop the C channel and call C as the base that fires no channel
     spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
@@ -822,3 +903,76 @@ def test_e2e_cli(tmp_path, group_by_tile):
 
     for suffix1, suffix2, image_path in images_diff:
         diff_sbs_output_images(suffix1, suffix2, image_path, group_by_tile)
+
+
+@pytest.mark.cli_e2e
+def test_spot_detect_deep_then_reads(tmp_path, monkeypatch):
+    # a deep-learning spot detection method writes the `max` image, so reads can run
+    import sys
+    from types import ModuleType
+
+    import scallops.__main__
+    from scallops.tests.test_spots import _FakeSpotiflow
+
+    module, model_module = ModuleType("spotiflow"), ModuleType("spotiflow.model")
+    model_module.Spotiflow = _FakeSpotiflow
+    module.model = model_module
+    monkeypatch.setitem(sys.modules, "spotiflow", module)
+    monkeypatch.setitem(sys.modules, "spotiflow.model", model_module)
+
+    segment_path = str(tmp_path / "segment.zarr")
+    exp = Experiment()
+    exp.labels["A1-102-cell"] = (
+        read_image(str(data_path.joinpath("process_fig4", "10X_A1_Tile-102.cells.tif")))
+        .squeeze()
+        .data
+    )
+    exp.save(segment_path)
+    spot_detect_zarr = str(tmp_path / "spot_detect.zarr")
+    reads_output = str(tmp_path / "reads")
+    commands = [
+        [
+            "spot-detect",
+            "--images",
+            str(data_path.joinpath("experimentC", "input")),
+            "--channel",
+            "1",
+            "2",
+            "3",
+            "4",
+            "--output=" + spot_detect_zarr,
+            "--subset=A1-102",
+            "--groupby",
+            "well",
+            "tile",
+            "--image-pattern=10X_c{t}-SBS-{t}/{mag}X_c{t}-{exp}-{t}_{well}_Tile-{tile}.{datatype}.tif",
+            "--spot-detection-method",
+            "spotiflow",
+            # run in this process, where the fake spotiflow is installed: worker
+            # processes of a distributed cluster would import the real package
+            "--client",
+            "none",
+        ],
+        [
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--threshold-peaks",
+            "0",
+            "--crosstalk-correction-method",
+            "none",
+            "--output=" + reads_output,
+            "--label-name",
+            "cell",
+        ],
+    ]
+    for command in commands:
+        monkeypatch.setattr(sys, "argv", ["scallops", "pooled-sbs"] + command)
+        scallops.__main__.main()
+    assert os.path.exists(os.path.join(spot_detect_zarr, "images", "A1-102-max"))
+    reads = pd.read_parquet(os.path.join(reads_output, "reads", "A1-102.parquet"))
+    assert len(reads) > 0
