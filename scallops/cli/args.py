@@ -54,6 +54,29 @@ def _sort_groups_recursive(parser: argparse.ArgumentParser) -> None:
                 _sort_groups_recursive(subparser)
 
 
+class _DefaultsHelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    """Show each argument's default in its help, except a ``None`` default: those
+    options either take no default or say in their help what unset means."""
+
+    def _get_help_string(self, action: argparse.Action) -> str | None:
+        if action.default is None:
+            return action.help
+        default = action.default
+        if (
+            isinstance(default, int)
+            and not isinstance(default, bool)
+            and abs(default) >= 1000
+            and action.help
+            and action.help is not argparse.SUPPRESS
+            and "%(default)" not in action.help
+            and action.option_strings
+            and action.nargs != 0
+        ):
+            # thousands separators for large integers (e.g. 500,000)
+            return f"{action.help} (default: {default:,})"
+        return super()._get_help_string(action)
+
+
 def add_command(
     subparsers: SubParsers, name: str, default_help: bool, **kwargs: Any
 ) -> argparse.ArgumentParser:
@@ -68,9 +91,7 @@ def add_command(
     """
     kwargs.setdefault(
         "formatter_class",
-        argparse.ArgumentDefaultsHelpFormatter
-        if default_help
-        else argparse.HelpFormatter,
+        _DefaultsHelpFormatter if default_help else argparse.HelpFormatter,
     )
     return subparsers.add_parser(name, **kwargs)
 
@@ -413,5 +434,6 @@ def barcodes_arg(parser: ArgContainer, required: bool = True) -> None:
         "--barcodes",
         dest="barcodes",
         required=required,
-        help="Path to the barcode CSV file containing a column named 'barcode'.",
+        help="Path to the barcode CSV file, with a column of barcodes (named "
+        "'barcode', or by `--barcode-col`).",
     )
