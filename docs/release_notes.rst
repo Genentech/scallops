@@ -26,10 +26,6 @@ Release Notes
     * The features (``intensity``, ``intensitydistribution``,
       ``intensitydistributionzernike``, ``sizeshape``, ``colocalization``, ``haralick``) use cp-measure's
       numba backends, 1.4x to 70x faster per block depending on the feature.
-    * Without ``--client`` or ``--dask-cluster``, ``scallops features`` gives each worker of
-      its local cluster up to 4 threads (and fewer workers) when computing ``intensity``,
-      ``intensitydistribution``, ``haralick`` or ``colocalization``, as it already did for
-      ``sizeshape`` and ``intensitydistributionzernike``: their numba kernels release the GIL.
     * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as
       ``intensity`` does, so its values can change for objects whose bounding box reaches
       the edge of their batch's crop.
