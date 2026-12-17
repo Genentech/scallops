@@ -25,9 +25,9 @@ Experiment Data Structure
 
 Reading
 =======
-Read images (TIFF, ND2, other Bio-Formats-supported formats, and OME-Zarr), whole experiments,
-barcode libraries, and in situ sequencing reads, and convert between physical and pixel
-coordinates using image metadata.
+Read images (TIFF, OME-TIFF, ND2, and OME-Zarr; other formats need an additional bioio reader
+plugin), whole experiments, barcode libraries, and in situ sequencing reads, and
+convert between physical and pixel coordinates using image metadata.
 
 .. autosummary::
     :toctree: generated
@@ -58,21 +58,48 @@ per-object crops.
     scallops.zarr_io.write_zarr
 
 
+Illumination Correction
+=======================
+Estimate an illumination correction image from many images, and apply it.
+
+.. autosummary::
+    :toctree: generated
+
+    scallops.illumination_correction.apply_illumination_correction
+    scallops.illumination_correction.smooth_and_rescale
+
+
 Features
 ========
-Locate labeled objects (for example nuclei or cells), measure per-object features such as
-intensity, size and shape, texture, colocalization, and granularity, then normalize the features,
-rank them for each perturbation against a reference (for example non-targeting controls), and
-aggregate them per perturbation.
+Locate labeled objects (for example nuclei or cells) and measure per-object features such as
+intensity, size and shape, texture, colocalization, granularity, and puncta.
 
 .. autosummary::
     :toctree: generated
 
     scallops.features.find_objects.find_objects
     scallops.features.generate.label_features
+
+Perturbation Maps
+-----------------
+Build perturbation maps from per-object features (the ``scallops pert-map`` command): filter and
+normalize the features, reduce them with PCA, rank them for each perturbation against a reference (for example
+non-targeting controls), aggregate them per perturbation, apply typical variation normalization, and benchmark the
+resulting similarities against known relationships.
+
+.. autosummary::
+    :toctree: generated
+
+    scallops.features.preprocessing.filter_data
     scallops.features.normalize.normalize_features
+    scallops.features.decomposition.PCA
+    scallops.features.normalize.typical_variation_normalization
     scallops.features.rank.rank_features
     scallops.features.agg.agg_features
+    scallops.features.map_eval.pairwise_similarities
+    scallops.features.map_eval.recall
+    scallops.features.map_eval.read_corum
+    scallops.features.map_eval.read_gmt
 
 
 Registration

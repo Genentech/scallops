@@ -18,10 +18,11 @@ FAQ
 
         TMPDIR=. pip install scallops
 
-#. How do I use StarDist or other deep learning models when the workflow can't download them?
+#. How do I use StarDist, Cellpose, or other deep learning models when the workflow can't download them?
     Some workflow environments (e.g. AWS HealthOmics) prohibit accessing public websites.
     You need to download model files to an accessible location, and set the workflow input, ``model_dir``
-    to this location.
+    to this location. Outside a workflow, set the ``SCALLOPS_MODEL_DIR`` environment variable to the
+    location instead; ``model_dir`` sets this variable for the segmentation tasks.
 
     Example::
 
@@ -30,7 +31,10 @@ FAQ
 
     SCALLOPS looks for the StarDist model as ``2D_versatile_fluo.zip``, which is why the ``aws s3 cp``
     command above gives the file that name.
-    In your OPS workflow input JSON, set ``model_dir`` to ``s3://my-bucket/model/``
+    In your OPS workflow input JSON, set ``model_dir`` to ``s3://my-bucket/model/``.
+
+    For Cellpose 4, store the model file under its ``pretrained_model`` name (for example
+    ``cpsam_v2``, the default) in the same location.
 
 #. How do I pass configuration parameters when reading or writing to S3, GCP, or other file systems?
     SCALLOPS uses fsspec_ for I/O operations. Please see `fsspec configuration documentation`_ for more details.

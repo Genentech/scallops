@@ -47,7 +47,7 @@ Developer Instructions
 
 3. Create a new environment using venv, uv, mamba, conda or your preferred tool::
 
-    mamba create --name scallops python=3.12
+    mamba create --name scallops python=3.14
 
 4. Activate the environment::
 
@@ -137,6 +137,9 @@ The Dockerfile accepts these build arguments:
    * - ``CELLPOSE_VERSION``
      - empty
      - Cellpose version; empty uses the pin in ``requirements.cellpose.txt``
+   * - ``DASK_ML_VERSION``
+     - ``2025.1.0``
+     - dask-ml version (always installed)
 
 GPU support
 -----------

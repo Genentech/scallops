@@ -10,6 +10,9 @@ SCALLOPS
 SCALLOPS (**Scal**\ able **L**\ ibrary for **O**\ ptical **P**\ ooled **S**\ creens) is a Python package
 for analyzing Optical Pooled Screens (OPS) imaging data at scale, built on xarray, dask, and zarr.
 
+The source code is available on `GitHub <https://github.com/Genentech/scallops>`_, where you can
+report issues and contribute.
+
 Key Features
 ------------
 * **Scales from a laptop to the cloud**: the same commands run locally or distributed via Dask, on AWS
@@ -21,7 +24,7 @@ Key Features
   composed from their underlying tasks; see :doc:`workflows`.
 * **Standard output formats**: images as OME-Zarr, tables as Parquet, aggregated results as AnnData;
   see :ref:`outputs`.
-* **Python API**: every pipeline step is also a documented function, for use outside the CLI; see
+* **Python API**: pipeline steps are also documented functions, for use outside the CLI; see
   :doc:`api`.
 * **Notebook examples**: :doc:`example Jupyter notebooks <example_notebooks>` walk through real-world
   datasets.

@@ -102,13 +102,11 @@ spots, calls reads and assigns barcodes to cells, and merges the barcodes with p
 
 Key Features:
 
-* **Spot Detection**: The spot detection subcommand identifies candidate peaks in the image data, which correspond to
-  sequencing spots. The results can be saved in multiple formats, including the raw data, filtered
-  images, and detected peaks.
-* **Reads Processing**: The reads subcommand processes the detected spots to assign sequencing reads to specific labels, such as
-  nuclei or cells. It also includes options for crosstalk correction between channels and outputs
-  corrected and uncorrected base intensities.
-* **Merging Data**: The merge subcommand joins in-situ barcodes with phenotype data, allowing for a combined view of
+* **Spot Detection**: The ``spot-detect`` subcommand identifies candidate sequencing spots in an SBS image.
+  The results are written to Zarr: the detected peaks and the max-filtered LoG image.
+* **Reads Processing**: The ``reads`` subcommand processes the detected spots to assign sequencing reads to specific labels, such as
+  nuclei or cells.
+* **Merging Data**: The ``merge`` subcommand joins in-situ barcodes with phenotype data, allowing for a combined view of
   sequencing and phenotype information.
 
 .. argparse::
@@ -122,9 +120,8 @@ scallops pert-map
 ===================
 
 The ``scallops pert-map`` command builds and evaluates perturbation maps from per-cell features (for
-example the ``merge-features`` output of the OPS workflow). It replaces the older ``norm-features``
-and ``rank-features`` commands. Each subcommand reads one or more Zarr, h5ad or Parquet inputs and
-writes to Zarr, h5ad or Parquet.
+example the ``merge-features`` output of the OPS workflow). Each subcommand reads one or more Zarr, h5ad or Parquet inputs and
+writes Zarr, h5ad, or Parquet output.
 
 Key Features:
 
@@ -165,7 +162,7 @@ This includes image alignment using elastix (ITK) and applying precomputed trans
 
 Key Features:
 
-* **ITK Registration**: The elastix subcommand performs registration of moving images to fixed images or across timepoints
+* **ITK Registration**: The ``elastix`` subcommand performs registration of moving images to fixed images or across timepoints
   using elastix (ITK). It supports the use of pre-configured ITK parameters and outputs transformed images and/or
   labels in Zarr format.
 * **Transform Application**: The ``transformix`` subcommand applies previously computed ITK transformations to images or labels,
@@ -193,7 +190,7 @@ Key Features:
   watershed-intensity, or Cellpose. It also supports various cytoplasmic channels, thresholding, and post-segmentation
   filtering.
 * **Overlap**: The ``overlap`` subcommand finds the fraction of each label in one segmentation that is contained within
-  labels of another segmentation (``--meta-output``), then renumbers the second segmentation (and any additional
+  labels of another segmentation, then renumbers the second segmentation (and any additional
   labels such as cytosol) to match the overlapping label in the first, writing the result to ``--label-output``. This
   matters most for cell segmentation algorithms (e.g. Cellpose) whose cell and nuclei labels don't already share IDs;
   with watershed or propagation, where they already do, renumbering has no effect.
@@ -218,8 +215,8 @@ Key Features:
   better result.
 * **Stage Position Handling**: Read stage positions directly from Bioformats-supported images, such as ``.nd2`` files,
   or from a CSV or Parquet file.
-* **Comprehensive Output**: Outputs stitched image in OME-ZARR format, stitched positions in Parquet format,
-  PDF report, tile boundary mask, and tile source labels in OME-ZARR format, plus a per-image channel alignment
+* **Comprehensive Output**: Outputs stitched image in OME-Zarr format, stitched positions in Parquet format,
+  PDF report, tile boundary mask, and tile source labels in OME-Zarr format, plus a per-image channel alignment
   record when channel alignment correction is used.
 * **Z-index**: Select a Z index, a maximum Z projection, the best-focused Z index of each tile, or per-tile Z
   indices from a Parquet file.
@@ -337,10 +334,6 @@ tile). The radial correction leaves such a band in every channel on its own; onl
 
 The crop used is saved in the per-image record (``fusion_crop``).
 
-.. _bioformats: https://www.openmicroscopy.org/bio-formats/
-.. _OME-ZARR: https://github.com/ome/ome-zarr-py
-.. _skimage: https://scikit-image.org/
-
 
 scallops stitch-preview
 =======================
@@ -364,11 +357,3 @@ Key Features:
 
 
 .. include:: outputs.rst
-
-
-.. _CorrectIlluminationCalculate: https://cellprofiler-manual.s3.amazonaws.com/CPmanual/CorrectIlluminationCalculate.html
-.. _bioio: https://bioio-devs.github.io/bioio/
-.. _dask: https://www.dask.org/
-.. _`(Singh et al. J Microscopy, 2014)`: https://www.ncbi.nlm.nih.gov/pmc/articles/PMC4359755/
-.. _`Blainey lab code`: https://github.com/feldman4/OpticalPooledScreens
-.. _elastix: https://elastix.lumc.nl/

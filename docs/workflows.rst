@@ -2,7 +2,7 @@
 Workflow Reference
 ********************
 
-SCALLOPS provides three end-to-end pipelines written in **WDL** (Workflow Description Language): stitching, OPS, and perturbation map building. These workflows are designed for scalability and reproducibility across various environments, including local machines, cloud infrastructure, and high-performance computing (HPC) clusters.
+SCALLOPS provides three end-to-end pipelines written in WDL_ (Workflow Description Language): stitching, OPS, and perturbation map building. These workflows are designed for scalability and reproducibility across various environments, including local machines, cloud infrastructure, and high-performance computing (HPC) clusters.
 
 .. contents:: Table of Contents
    :local:
@@ -47,7 +47,7 @@ images are grouped by those fields.
      - Description
    * - **urls**
      - Array[String]
-     - List of directories containing raw images (e.g S3 URLs).
+     - List of directories containing raw images (e.g., S3 URLs).
    * - **image_pattern**
      - String
      - Optional. Pattern with ``{field}`` placeholders used to parse metadata from file paths (e.g.,
@@ -69,10 +69,15 @@ images are grouped by those fields.
       "docker": "ghcr.io/genentech/scallops:<version>"
    }
 
+The example input files on this page omit the workflow name prefix; Cromwell and Terra require it
+(see `Running with miniwdl or Cromwell`_).
+
 Full Parameter Reference (Advanced)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Below is the complete list of exposed options, including optional settings for grouping, distortion correction, and resource allocation.
+Below are the commonly used options, including optional settings for grouping, distortion
+correction, and resource allocation. See the ``input {}`` block of ``wdl/stitch_workflow.wdl`` for
+all inputs.
 
 .. list-table::
    :widths: 25 15 60
@@ -86,7 +91,9 @@ Below is the complete list of exposed options, including optional settings for g
      - Metadata keys to group tiles by. Default: ``["plate", "well", "t"]``.
    * - **subset**
      - Array[String]
-     - Filter to process only specific groups (e.g., ``["A-1", "B-2"]``).
+     - Image keys (``groupby`` values joined by ``-``) to process. Values without ``*`` must
+       match a key exactly; ``*`` matches any characters. With the default ``groupby``, use
+       e.g. ``["A-1-*", "B-2-*"]`` to process all rounds of wells ``A-1`` and ``B-2``.
    * - **z_index**
      - String
      - Z-plane to stitch: a 0-based index, ``"max"`` for a maximum projection (the default), or
@@ -96,8 +103,8 @@ Below is the complete list of exposed options, including optional settings for g
      - The reference channel index used for calculating stitching offsets. Default: ``0``.
    * - **stitch_radial_correction_k**
      - String
-     - Coefficient for radial (barrel) distortion correction. Default ``"auto"`` estimates it;
-       ``"none"`` disables automatic estimation.
+     - Coefficient for radial (barrel) distortion correction: a number, ``"auto"`` (the
+       default) to estimate it, or ``"none"`` to disable radial correction.
    * - **stitch_max_shift**
      - Float
      - Maximum allowed shift of a tile from its stage position, in microns.
@@ -117,7 +124,7 @@ Below is the complete list of exposed options, including optional settings for g
      - Default ``true``. Set to ``false`` if images are pre-corrected.
    * - **illumination_agg_method**
      - String
-     - Method for flatfield calculation. Default: ``"mean"``.
+     - Method for flatfield calculation: ``"mean"`` (the default), ``"median"`` or ``"min"``.
    * - **expected_images**
      - Int
      - Expected number of images per group; the workflow fails if a group has a different number.
@@ -137,7 +144,8 @@ Outputs
 The workflow generates the following directory structure in ``output_directory``:
 
 * ``illumination_correction/``: Contains calculated flatfield images in OME-TIFF format.
-* ``stitch/``: Contains the stitched images in OME-Zarr format.
+* ``stitch/stitch.zarr``: The stitched images in OME-Zarr format.
+* ``stitch/stitch-report/``: Tile positions, overlap evaluation tables and QC PDF reports.
 
 --------------------------------------------------------------------------------
 
@@ -153,10 +161,10 @@ Workflow Steps
 **Phase 1: Phenotype Pre-processing**
     1.  **Registration**: Aligns multiple phenotypic rounds (if applicable) to a reference timepoint (e.g., "IF").
     2.  **Segmentation**: Segments Nuclei and Cells using the registered images.
-    3.  **Object Discovery**: Creates labeled object maps for Nuclei, Cells, and Cytosol.
+    3.  **Object Discovery**: Computes per-object tables (location, bounding box, area) for Nuclei, Cells, and Cytosol.
 
 **Phase 2: ISS Pre-processing**
-    1.  **Registration**: Aligns the ISS anchor round (t0) to the rest of cycles to prepare the coordinate space.
+    1.  **Registration**: Registers all ISS cycles to the first cycle (t0).
 
 **Phase 3: Integration & Analysis**
     1.  **Cross-Modality Registration**: Aligns the Phenotype images to the ISS coordinate space.
@@ -174,6 +182,11 @@ These are the parameters needed to run the OPS workflow. ``phenotype_dapi_channe
 ``phenotype_cyto_channel`` and ``reads_labels`` must be given even when only the ISS or only the
 phenotype analysis is run.
 
+With only these inputs, the workflow runs registration, segmentation and spot detection. Read
+calling and the merged outputs also need ``barcodes`` (and usually ``barcode_column``), and
+feature extraction needs at least one of ``phenotype_nuclei_features``,
+``phenotype_cell_features`` or ``phenotype_cytosol_features`` (see the tables below).
+
 .. list-table::
    :widths: 20 15 65
    :header-rows: 1
@@ -186,7 +199,8 @@ phenotype analysis is run.
      - Base path for outputs.
    * - **iss_url**
      - String
-     - Path to stitched ISS Zarr (Required if running ISS analysis).
+     - Path to stitched ISS Zarr (Required if running ISS analysis). Read calling also needs
+       ``phenotype_url``, because reads are assigned to the phenotype labels registered to ISS.
    * - **phenotype_url**
      - String
      - Path to stitched Phenotype Zarr (Required if running Phenotype analysis).
@@ -220,7 +234,8 @@ phenotype analysis is run.
 Full Parameter Reference (Advanced)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Below is the complete list of exposed options covering registration, feature extraction, spot detection, and library configuration.
+Below are the commonly used options covering registration, feature extraction, spot detection,
+and library configuration. See the ``input {}`` block of ``wdl/ops_workflow.wdl`` for all inputs.
 
 **Data & Grouping**
 
@@ -300,6 +315,11 @@ Below is the complete list of exposed options covering registration, feature ext
    * - **features_nuclei_min_area**
      - Int
      - Nuclei smaller than this area (in pixels) are left out of the feature tables.
+   * - **features_label_filter**
+     - String
+     - Query selecting the labels to compute features for. Default: ``"~barcode_count_0.isna()"``,
+       so features are only computed for labels that were assigned a barcode. Set to ``""`` to
+       compute features for all labels.
 
 **Sequencing (ISS)**
 
@@ -344,13 +364,23 @@ Below is the complete list of exposed options covering registration, feature ext
      - Path containing deep learning model resources (See :doc:`FAQ <faq>` for more details.)
    * - **run_<task>**
      - Boolean
-     - Set to ``false``, (e.g. run_nuclei_segmentation) to skip task
+     - Set ``run_nuclei_segmentation``, ``run_cell_segmentation`` or ``run_spot_detect`` to
+       ``false`` to skip that task.
    * - **force_<task>**
      - Boolean
-     - Set to ``true``, to re-run task (e.g. force_segment_cell) even if output exists.
+     - Set to ``true`` to re-run a task even if output exists (e.g., ``force_segment_cell``).
    * - **Resources**
      - Various
      - ``segment_nuclei_cpu``, ``segment_nuclei_memory``, etc. can be set to override defaults.
+   * - **GPU segmentation**
+     - Various
+     - Set ``segment_nuclei_gpu_count`` and ``segment_nuclei_gpu_type`` (or the
+       ``segment_cell_`` equivalents), for example ``1`` and ``"nvidia-tesla-t4"``, to run
+       segmentation on a GPU. Only ``cellpose`` and ``stardist`` use the GPU. Set
+       ``gpu_docker`` to a GPU build of the image (see :doc:`install`); it is used only
+       by tasks with a GPU count set, and the other tasks keep using ``docker``.
+       ``zones`` must include zones that offer the GPU type. On Cromwell with the PAPI v2 backend, set ``nvidia_driver_version`` to a
+       driver that supports the image's CUDA version.
    * - **batch_size**
      - Int
      - Number of groups to process in one batch.
@@ -364,12 +394,16 @@ The ``output_directory`` will contain subdirectories for every major step:
 * ``segment.zarr``: Nuclei, cell and cytosol labels.
 * ``objects-nuclei/``, ``objects-cell/``, ``objects-cytosol/``: Object locations, bounding boxes and areas.
 * ``iss-registered-t0.zarr``: ISS cycles registered to the first cycle.
-* ``pheno-to-iss-registered.zarr``: Phenotype images and labels transformed to align with ISS.
-* ``features-nuclei-<index>/``, ``features-cell-<index>/``, ``features-cytosol-<index>/``: Parquet files containing calculated features. The ``<index>`` refers to different splits of the data that had been run in parallel.
+* ``pheno-to-iss-registered.zarr``: Phenotype DAPI channel and segmentation labels transformed
+  into ISS coordinates.
+* ``features-nuclei-<index>/``, ``features-cell-<index>/``, ``features-cytosol-<index>/``: Parquet
+  files containing calculated features. ``<index>`` is the 0-based position of the feature string
+  in ``phenotype_<compartment>_features``; each entry runs as a separate task.
 * ``spot-detect.zarr``: Detected spots and spot detection images.
 * ``reads/``: Called reads and barcode assignments per cell.
 * ``merge-sbs-metadata/``: Barcode assignments merged with object locations and registration QC.
-* ``merge-features/``: **Final Output.** Parquet tables linking cell IDs, barcodes, and phenotypic features.
+* ``merge-features/``: **Final Output.** Parquet tables linking cell IDs, barcodes, and phenotypic
+  features (written only when ``barcodes`` and at least one ``phenotype_*_features`` are given).
 
 The output folder names can be changed with the ``*_suffix`` inputs. See :ref:`outputs` for the
 contents of each output.
@@ -389,6 +423,14 @@ The required inputs are ``inputs`` (one or more Zarr, h5ad or Parquet paths or g
 ``"gene_symbol=='NTC'"``) and ``docker``. Each step writes to ``output_directory``
 (``filter.zarr``, ``normalize.zarr``, ``pca.zarr``, ``tvn.zarr``, ``agg.zarr``, ``sim.zarr``,
 ``recall.parquet`` and ``enrichment.parquet``). See ``wdl/pert_map_workflow.wdl`` for all inputs.
+
+The recall and enrichment steps run only when their reference files are given; both inputs
+default to ``[]``, which skips the step:
+
+* ``recall_ground_truth_corum``: one or more CORUM complex files used as ground truth for recall.
+* ``enrichment_sets``: one or more gene set files in GMT format used for enrichment.
+
+See :ref:`pert_map_outputs` for the contents of each output.
 
 --------------------------------------------------------------------------------
 
@@ -445,7 +487,8 @@ Create a JSON file (e.g., ``ops_input.json``) defining your inputs. Below is a m
 
 Step 2: Run with miniwdl-omics-run
 ----------------------------------
-Use the ``miniwdl-omics-run`` utility to submit the workflow. This tool zips your local WDL files, uploads them to S3, and triggers the HealthOmics run.
+Use the ``miniwdl-omics-run`` utility to submit the workflow. This tool zips your local WDL files
+and their imports, registers them as a HealthOmics workflow, and starts the run.
 
 .. code-block:: bash
 
@@ -461,8 +504,26 @@ Arguments Explained:
 * **Workflow File**: Points to the local main WDL file (e.g., ``wdl/ops_workflow.wdl``). It will automatically bundle dependencies like ``ops_tasks.wdl``.
 * **-i**: The input JSON file you created in Step 1.
 * **--role-arn**: The AWS IAM role ARN that HealthOmics assumes to access S3 and CloudWatch.
-* **--output-uri**: The S3 location where HealthOmics will store execution logs (different from the workflow ``output_directory``).
+* **--output-uri**: The S3 prefix where HealthOmics writes the run outputs (separate from the
+  workflow ``output_directory``).
 * **--name**: A custom name for the run to identify it in the AWS Console.
+
+--------------------------------------------------------------------------------
+
+Running with miniwdl or Cromwell
+================================
+
+To run a workflow locally (or on any `miniwdl <https://miniwdl.readthedocs.io/>`__ backend), pass
+the WDL file and the input JSON:
+
+.. code-block:: bash
+
+   miniwdl run wdl/ops_workflow.wdl -i ops_input.json
+
+miniwdl accepts input keys with or without the workflow name prefix. Cromwell (including Terra)
+requires the prefix, so write each key as ``<workflow name>.<input name>``, for example
+``"ops_workflow.output_directory"`` or ``"stitch_workflow.urls"``. On Terra, import the workflow
+and set the same inputs in the workflow configuration.
 
 --------------------------------------------------------------------------------
 

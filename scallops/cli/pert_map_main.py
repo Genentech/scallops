@@ -152,7 +152,7 @@ def _create_aggregate_parser(subparsers: SubParsers, default_help: bool) -> None
         subparsers,
         "aggregate",
         default_help,
-        help="Run aggregatation",
+        help="Run aggregation",
     )
     required = parser.add_argument_group("required arguments")
     input_arg(required)
@@ -184,7 +184,7 @@ def _create_tvn_parser(subparsers: SubParsers, default_help: bool) -> None:
         subparsers,
         "tvn",
         default_help,
-        help="Run TNV",
+        help="Run TVN",
     )
     required = parser.add_argument_group("required arguments")
     input_arg(required)

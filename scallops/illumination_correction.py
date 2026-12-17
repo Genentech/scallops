@@ -47,12 +47,12 @@ def apply_illumination_correction(
     return img
 
 
-def _smooth_and_rescale(
-    im: xr.DataArray, smooth: int | None, rescale: bool
+def smooth_and_rescale(
+    img: xr.DataArray, smooth: int | None, rescale: bool
 ) -> xr.DataArray:
     """Smooth and rescale an image using a median filter and robust rescaling.
 
-    :param im: Input image as an xarray DataArray.
+    :param img: Input image as an xarray DataArray.
     :param smooth: Disk size for the median filter; if None, a default value is computed.
     :param rescale: Boolean indicating whether to apply robust rescaling.
     :return: Smoothed and rescaled image as an xarray DataArray.
@@ -60,7 +60,7 @@ def _smooth_and_rescale(
     apply_by = ["c"]
     if smooth is None:
         # Default smooth size is 1/20th of the image area
-        smooth = int(np.sqrt((im.shape[-1] * im.shape[-2]) / (np.pi * 20)))
+        smooth = int(np.sqrt((img.shape[-1] * img.shape[-2]) / (np.pi * 20)))
         logger.info(f"Smooth: {smooth}")
 
     if smooth > 0:
@@ -70,8 +70,8 @@ def _smooth_and_rescale(
                 warnings.simplefilter("ignore")  # Suppress large bin warning
                 return skimage.filters.median(x, disk, behavior="rank")
 
-        im = apply_data_array(
-            im.astype(np.uint16, copy=False),
+        img = apply_data_array(
+            img.astype(np.uint16, copy=False),
             apply_by,
             _median_filter,
             disk=skimage.morphology.disk(smooth),
@@ -91,9 +91,11 @@ def _smooth_and_rescale(
             x = x / robust_min
             return x.clip(min=1)
 
-        im = apply_data_array(im.astype(float, copy=False), apply_by, _rescale_channels)
+        img = apply_data_array(
+            img.astype(float, copy=False), apply_by, _rescale_channels
+        )
 
-    return im
+    return img
 
 
 def illumination_correction(
@@ -196,5 +198,5 @@ def illumination_correction(
     image = image.compute()  # image is now small so load into memory
     if tmp_dir is not None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    image = _smooth_and_rescale(image, smooth, rescale)
+    image = smooth_and_rescale(image, smooth, rescale)
     return image, keys, z_index

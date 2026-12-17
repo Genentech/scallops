@@ -20,25 +20,24 @@ Images and labels
 Images and segmentation labels are written as `OME-Zarr <https://ngff.openmicroscopy.org/0.4/>`__
 (version 0.4, stored in Zarr format 2). Images are under ``images/`` and labels under
 ``labels/``, each named by the image key. Label names add a suffix such as ``-nuclei``
-or ``-cell``:
+or ``-cell``. ``scallops segment`` writes only labels:
 
 .. code:: text
 
    segment.zarr/
-   ├── images/
-   │   └── A-3/
-   │       ├── .zattrs        # OME-Zarr multiscales metadata
-   │       └── s0/            # full-resolution array
    └── labels/
        ├── A-3-nuclei/
        │   └── s0/
        ├── A-3-cell/
        │   └── s0/
        └── A-3-cytosol/
-           └── s0/
+           └── s0/            # full-resolution array
 
-Read them with :func:`scallops.io.read_experiment`, or open a single array with
-``scallops.zarr_io.open_ome_zarr`` and :func:`scallops.zarr_io.read_ome_zarr_array`.
+Each image or label group holds the OME-Zarr multiscales metadata and an ``s0`` array (see the
+stitching output below for a store with both ``images/`` and ``labels/``).
+
+Read them with :func:`scallops.io.read_experiment`, or open a single image with
+``scallops.io.read_image``.
 The stores can also be viewed in napari with the ``napari-ome-zarr`` plugin (install the
 ``napari`` extra).
 
@@ -165,7 +164,6 @@ Writes a directory with one subdirectory per output type:
    ├── labels/A-3.parquet      # one row per cell (barcode assignment)
    ├── bases/A-3.parquet       # one row per spot, cycle and base (--save-bases)
    ├── crosstalk/A-3-w.zarr    # crosstalk correction matrix
-   └── spots/                     # computed peak thresholds
 
 The crosstalk matrix is written unless ``--crosstalk-correction-method none`` is used.
 By default only spots inside a label (``--label-name``) are called; use ``--all-labels``
@@ -185,16 +183,24 @@ Q_mean, Q_min      Mean and minimum of ``Q`` across cycles
 barcode_match      Whether ``barcode`` is in the barcodes file
 ================== ==============================================================
 
-``labels/{key}.parquet`` assigns barcodes to each label from the reads it contains.
-Reads with the same barcode are grouped and ranked by their summed ``Q_mean`` (then
-summed ``peak``); the top two barcodes are reported with suffixes ``_0`` and ``_1``:
+With ``--mismatches``, reads within that many mismatches of a single closest barcode are
+corrected: ``barcode`` is set to that barcode, ``barcode_match`` becomes ``True``, and the
+columns ``barcode_uncorrected``, ``mismatches``, ``mismatches2``, ``closest_match`` and
+``closest_match2`` are added (``mismatches`` is empty for reads that matched exactly).
+
+``labels/{key}.parquet`` assigns barcodes to each label from the reads it contains. Only
+reads inside a label that match a barcode in the barcodes file and whose ``peak`` is above
+``--threshold-peaks`` are used; if any of a label's reads matched exactly, its corrected reads
+are left out. Counts and sums below are over these reads. Reads with the same barcode are
+grouped and ranked by their summed ``Q_mean`` (then summed ``peak``); the top two barcodes
+are reported with suffixes ``_0`` and ``_1``:
 
 ========================================== ==================================================
 Column                                     Description
 ========================================== ==================================================
 label                                      Label ID
 barcode_0, barcode_1                       Top two barcodes
-barcode_count                              Total number of reads in the label
+barcode_count                              Total number of reads used for the label
 barcode_count_{i}                          Number of reads with ``barcode_{i}``
 barcode_Q_mean_{i}, barcode_Q_min_{i}      Summed ``Q_mean`` and ``Q_min`` of the reads with
                                            ``barcode_{i}``
@@ -217,19 +223,21 @@ Merging (``pooled-sbs merge``)
 
 Joins the barcode assignments (``reads/labels``) with the phenotype tables from
 ``scallops features`` and ``scallops find-objects`` and annotates each barcode using the
-barcodes CSV. Writes one table per image key, ``{output}/{key}.parquet`` (or Zarr with
-``--format zarr``), indexed by ``label``. Columns include the ``labels`` columns above,
+barcodes CSV. Writes one table per image key, ``{output}/{key}.parquet`` (or an AnnData Zarr
+store, ``{output}/{key}.zarr``, with ``--format zarr``), indexed by ``label``. Columns include the ``labels`` columns above,
 all phenotype feature columns, and the barcodes CSV columns for ``barcode_0`` (for example
 ``sgRNA``, ``gene_symbol``) and for ``barcode_1`` (with suffix ``_1``).
 
-Use ``--join-sbs`` and ``--join-phenotype`` to choose whether cells missing from the
-SBS or phenotype tables are kept (``outer``) or dropped (``inner``).
+``--join-phenotype`` sets how several phenotype tables are combined with each other, and
+``--join-sbs`` sets how the barcode assignments are joined to the combined phenotype table.
+With ``outer`` (the default), labels missing from one side are kept; with ``inner``, they are
+dropped.
 
 Features (features, find-objects)
 ---------------------------------
 
-``scallops features`` writes one directory per label type, with a features table and an
-objects table for each image key:
+``scallops features`` writes one directory per label type, with a features table for each
+image key and, when ``--objects`` is not given, an objects table:
 
 .. code:: text
 
@@ -244,7 +252,8 @@ objects table for each image key:
 Rows are labels, indexed by label ID. Columns follow CellProfiler naming,
 ``{Compartment}_{Category}_{Feature}_{Channel}``, for example
 ``Nuclei_Intensity_MeanIntensity_Channel0``, ``Cells_AreaShape_Area``, or
-``Nuclei_Correlation_Pearson_Channel0_Channel1``. Channels are numbered from 0.
+``Nuclei_Correlation_Pearson_Channel0_Channel1``. The compartment prefixes are ``Nuclei``,
+``Cells`` and ``Cytoplasm`` (for cytosol labels). Channels are numbered from 0.
 
 ``scallops find-objects`` writes only the objects table,
 ``{output}/{label_name}/{key}-objects.parquet``, with columns such as
@@ -295,3 +304,76 @@ T2-A05   583195   0.657           354.96             3.10       0.0            0
 ``scallops dialout report`` combines the per-pool results into plots (summary
 statistics, matches, mismatches and guide ranks), written to a PDF or, if the output is a
 directory, as individual PNG files.
+
+.. _pert_map_outputs:
+
+Perturbation maps (pert-map)
+----------------------------
+
+Most ``scallops pert-map`` subcommands write an AnnData object, as AnnData Zarr when the
+output path ends in ``.zarr`` and as h5ad otherwise. The command-line arguments and SCALLOPS
+version are stored in ``uns["scallops"]`` (unless ``--no-version`` is given). The default output
+names below are the ones used by the perturbation map workflow.
+
+=============================== =================================================================
+Subcommand (workflow output)    Contents
+=============================== =================================================================
+``filter`` (``filter.zarr``)    The input features (values unchanged) after dropping objects with
+                                too many missing or infinite values and keeping the features
+                                selected by variance or ``--n-features``. The variance is
+                                computed on min-max scaled values unless ``--no-scale`` is given,
+                                and with ``--by`` is the median over groups
+``normalize``                   Normalized per-object features with the same objects and features
+(``normalize.zarr``)            as the input. With a Parquet output path, writes one table with
+                                the features and the ``obs`` columns instead
+``pca`` (``pca.zarr``)          Principal components for each object (``X``, one column per
+                                component) with the input ``obs``. Features with any
+                                non-finite value are dropped before fitting. ``uns["pca"]``
+                                holds ``variance_ratio``, ``variance``, ``mean``, ``PCs`` (the
+                                components) and ``features`` (the features the PCA was fit on)
+``tvn`` (``tvn.zarr``)          Principal components after typical variation normalization
+                                against the ``--reference-query`` objects
+``aggregate`` (``agg.zarr``)    Mean profile of each perturbation: one row per ``--by`` value
+                                (values joined by ``-`` when several columns are given), with the
+                                ``--by`` columns and ``count`` (number of objects) in ``obs``
+``similarity-matrix``           Square matrix of cosine similarities between the aggregated
+(``sim.zarr``)                  profiles; ``obs`` and ``var`` are both the ``obs`` of the input
+=============================== =================================================================
+
+``recall`` writes a Parquet table (``recall.parquet``) measuring how often perturbation pairs
+known to be in the same complex are more similar than random pairs. The perturbation names (the
+similarity matrix's ``obs`` index) must match the CORUM gene names. For each CORUM file and
+threshold:
+
+========= ====================================================================================
+Column    Description
+========= ====================================================================================
+threshold Percentile threshold in the distribution of all pairwise similarities. A threshold
+          of 0.5 or more counts pairs at or above it, a smaller one counts pairs at or below
+          it, and a pair such as ``(0.05, 0.95)`` counts both tails (stored as a string)
+recall    Fraction of CORUM pairs that pass the threshold
+null      Pairs used as the null distribution (``all``)
+dataset   File name of the CORUM file
+========= ====================================================================================
+
+``enrichment`` writes a Parquet table (``enrichment.parquet``) with one row per gene set that
+has at least 10 perturbations in the similarity matrix. A two-sample Kolmogorov-Smirnov test
+compares similarities within the set with similarities between set members and all other
+perturbations:
+
+============ ==========================================================================
+Column       Description
+============ ==========================================================================
+name         Gene set name from the GMT file
+size         Number of perturbations in the set
+within_mean  Mean similarity between pairs of set members
+between_mean Mean similarity between set members and perturbations outside the set
+statistic    Kolmogorov-Smirnov statistic
+pvalue       Kolmogorov-Smirnov p-value
+FDR          Benjamini-Hochberg adjusted p-value
+============ ==========================================================================
+
+``rank`` writes a Parquet table with one row per perturbation and feature, comparing the objects
+with each perturbation against the ``--reference`` objects: ``perturbation``, ``feature``, ``statistic``, ``p-value``, ``FDR``
+(Benjamini-Hochberg), ``fold_change`` (treatment mean / reference mean), ``log2FoldChange``,
+``treatment_mean``, ``reference_mean``, ``treatment_n`` and ``reference_n``.

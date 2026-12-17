@@ -3,8 +3,6 @@ Tutorials and Examples
 
 The following notebooks walk through key SCALLOPS workflows, from getting familiar with the
 library's data model to running a complete end-to-end Optical Pooled Screen (OPS) analysis.
-They are designed to be followed in order for new users, though each notebook can also be
-consulted independently as a reference.
 
 All notebooks can be run locally with a working SCALLOPS installation (see :doc:`install`).
 Example data paths in the notebooks may need to be updated to reflect your local setup.
@@ -17,7 +15,7 @@ OPS Analysis
 A focused walkthrough of the Optical Pooled Screening analysis steps: ISS image registration,
 nuclei and cell segmentation, spot detection and base calling, barcode assignment to cells, and
 phenotypic feature extraction. Includes visualization and quality-control metrics throughout.
-Useful as a reference for any individual OPS analysis step.
+Useful as a reference for individual OPS analysis step.
 
 `Open notebook <notebooks/ops.ipynb>`_
 

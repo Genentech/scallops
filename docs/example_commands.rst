@@ -57,7 +57,7 @@ flatfield image when writing the stitched image.
 Example::
 
    scallops stitch \
-   --images "s3://xxx-input/"\
+   --images "s3://xxx-input/" \
    --image-pattern "20231010_10x_6W_SBS_c{t}/plate{plate}/Well{well}_Point{skip}_{skip}_Channel{skip}_Seq{skip}.nd2" \
    --ffp "s3://xxx/stitch/iss/illumination_correction/{plate}-{well}-{t}.ome.tiff" \
    --image-output "s3://xxx/stitch/iss/stitch/stitch.zarr" \
@@ -114,8 +114,9 @@ Register Phenotype Images
 
 Create a single image stack registered to the IF DAPI channel. ``--unroll-channels`` stacks the
 channels of every phenotype round into the ``c`` dimension of the registered image, and ``--time`` selects
-the reference round to align to. Rounds keep their input order (FISH, then IF), so the registered image
-has the FISH channels followed by the IF channels.
+the reference round to align to. Rounds are ordered by their ``t`` value (here FISH before IF; use
+``--sort`` to change the order), so the registered image has the FISH channels followed by the IF
+channels.
 
 Example::
 
@@ -349,11 +350,12 @@ Find objects in ISS image::
     --label-suffix nuclei \
     --output s3://xxx/ops/objects-nuclei-iss
 
-Compute correlation in nuclei bounding boxes between ISS DAPI channel and registered IF DAPI channel::
+Compute correlation in nuclei bounding boxes between ISS DAPI channel and the registered phenotype DAPI
+channel (channel 0 of the phenotype image, the FISH DAPI)::
 
 
     scallops features \
-    --features-nuclei correlationpearsonbox_0_s0 \
+    --features-nuclei correlation-pearson-box_0_s0 \
     --labels s3://xxx/ops/pheno-to-iss-registered.zarr \
     --objects s3://xxx/ops/objects-nuclei-iss \
     --groupby plate well \
@@ -366,10 +368,12 @@ Compute correlation in nuclei bounding boxes between ISS DAPI channel and regist
     --channel-rename '{"0":"ISS","s0":"PHENO"}'
 
 
-Compute correlation in nuclei bounding boxes between ISS DAPI channel at t=0 and other times::
+Compute correlation in nuclei bounding boxes between ISS DAPI channel at t=0 and other times. This
+example has 7 cycles of 5 channels each, with DAPI first, so the DAPI channels of the later cycles are
+5, 10, ..., 30::
 
     scallops features \
-    --features-nuclei correlationpearsonbox_0_0:35:5 \
+    --features-nuclei correlation-pearson-box_0_5:35:5 \
     --labels s3://xxx/ops/pheno-to-iss-registered.zarr \
     --objects s3://xxx/ops/objects-nuclei-iss \
     --groupby plate well \
@@ -382,7 +386,7 @@ Compute correlation in nuclei bounding boxes between ISS DAPI channel at t=0 and
 Compute correlation in nuclei bounding boxes between IF DAPI channel and FISH DAPI channel::
 
     scallops features \
-    --features-nuclei correlationpearsonbox_0_4 \
+    --features-nuclei correlation-pearson-box_0_4 \
     --labels s3://xxx/ops/segment.zarr \
     --objects s3://xxx/ops/objects-nuclei \
     --groupby plate well \
@@ -427,7 +431,10 @@ Compare cells of each perturbation with non-targeting control cells. ``--referen
 uses cells whose ``gene_symbol`` is ``NTC`` as the reference. ``--feature-filter`` selects the features to
 test, and ``--label-filter`` keeps only cells that pass QC. In this example, a cell is kept if all of its
 reads have the same barcode, its nuclei correlate well between ISS and phenotype images and between
-phenotype rounds, and it doesn't touch a stitching boundary.
+phenotype rounds, and it doesn't touch a stitching boundary. Both boundary steps write a
+``Cells_Location_IntersectsBoundary_Channel0`` column, so ``merge`` appends the directory name to the
+second (``..._intersects-boundary-t``); because the name contains hyphens, it is quoted with
+backticks, escaped here inside the shell's double quotes.
 
 Example::
 
@@ -439,12 +446,13 @@ Example::
     Nuclei_Correlation_PearsonBox_ISS_PHENO>0.9 & \
     Nuclei_Correlation_PearsonBox_FISH_IF>0.9 & \
     Cells_Location_IntersectsBoundary_Channel0==False & \
-    Cells_Location_IntersectsBoundary_Channel0_intersects_boundary_t==False" \
+    \`Cells_Location_IntersectsBoundary_Channel0_intersects-boundary-t\`==False" \
     --output s3://xxx/ops/rank-features/A-3.parquet
 
 
-Volcano Plot. ``fold_change`` is the ratio of the treatment mean to the reference mean, so this example
-highlights features on ``log2FoldChange`` to catch both increases and decreases.
+Volcano Plot. ``fold_change`` is the ratio of the treatment mean to the reference mean. This example
+plots one feature and labels the perturbations with ``|log2FoldChange| > 1`` and ``FDR < 0.05``,
+which catches both increases and decreases.
 :func:`scallops.visualize.distribution.volcano_plot` provides a ready-made version of this plot.
 
 

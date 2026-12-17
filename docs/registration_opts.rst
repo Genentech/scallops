@@ -1,4 +1,4 @@
-Predefined Registration parameters
+Predefined registration parameters
 ----------------------------------------
 
 SCALLOPS provides a set of predefined parameters for registration. The default is ``affine nl-100``.
@@ -28,6 +28,7 @@ the suffixes ``ams`` and ``anc`` respectively. For example, ``rigid-anc``.
 Note that parameters can be composed in any manner. For example ``rigid affine nl-100``.
 
 To use custom registration parameters, pass JSON or elastix text parameter files to ``--itk-parameters``.
+
 Please refer to the `Elastix <ElastixWebsite_>`_ manual for more information.
 
 

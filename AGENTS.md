@@ -26,7 +26,7 @@ scikit-image, and anndata, and ships a `scallops` CLI plus WDL workflows for Ter
 ## Setup
 
 ```bash
-uv venv --python 3.12 && source .venv/bin/activate
+uv venv --python 3.14 && source .venv/bin/activate
 uv pip install -r requirements.txt -e ".[test,dev]"
 pre-commit install
 ```
@@ -77,7 +77,7 @@ pytest -m "not cli_e2e"                     # skip slow end-to-end CLI/WDL tests
   `miniwdl_local` (`scallops/_miniwdl_local.py`, registered as a miniwdl plugin entry point),
   which runs tasks without containers. It lives in the package, not `tests/`, because tests are
   excluded from the wheel and miniwdl loads every registered backend.
-- CI (`.github/workflows/test.yml`) runs on Python 3.13 with `pytest -n auto`.
+- CI (`.github/workflows/test.yml`) runs on Python 3.13 and 3.14 with `pytest -n auto`.
 
 ## Code style
 
