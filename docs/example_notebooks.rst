@@ -15,7 +15,7 @@ OPS Analysis
 A focused walkthrough of the Optical Pooled Screening analysis steps: ISS image registration,
 nuclei and cell segmentation, spot detection and base calling, barcode assignment to cells, and
 phenotypic feature extraction. Includes visualization and quality-control metrics throughout.
-Useful as a reference for individual OPS analysis step.
+Useful as a reference for individual OPS analysis steps.
 
 `Open notebook <notebooks/ops.ipynb>`_
 
