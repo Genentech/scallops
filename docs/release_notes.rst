@@ -2,7 +2,7 @@
 Release Notes
 *****************
 
-* Unreleased
+* v1.0.4, December 17, 2026
     * ``scallops pooled-sbs spot-detect`` with several ``--sigma-log`` values reports each
       spot once. Peaks are still found at each sigma, but peaks at different sigmas within 1
       pixel of each other are merged, keeping the one with the largest ``peak`` value.
