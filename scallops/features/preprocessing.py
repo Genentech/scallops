@@ -109,12 +109,12 @@ def filter_data(
 
     :param data: AnnData object
     :param max_fraction_not_finite: Keep cells with <= `max_fraction_not_finite`
-    missing or infinite values
+        missing or infinite values
     :param min_variance: Keep features with variance >= `min_variance`
     :param max_variance: Keep features with variance <= `max_variance`
     :param n_features: Keep `n_features` after applying any min/max filter
     :param by: Column(s) in `data.obs` to stratify by when computing variance. If
-    provided, the median variance is used for filtering.
+        provided, the median variance is used for filtering.
     :param scale: Set to True to apply min-max scaling per group.
     :return: Filtered AnnData object
     """

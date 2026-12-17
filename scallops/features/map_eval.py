@@ -31,9 +31,9 @@ def recall(
     :param null_distribution: The null distribution to compare against
     :param query_distribution: The query distribution
     :param recall_thresholds: A sequence of pairs of floats (left, right) or single
-    floats. Single floats are used to perform one-sided recall. Thresholds should be
-    between 0 and 1.
-    :return Dataframe containing recall at given thresholds
+        floats. Single floats are used to perform one-sided recall. Thresholds should be
+        between 0 and 1.
+    :return: Dataframe containing recall at given thresholds
     """
     assert isinstance(query_distribution, da.Array) == isinstance(
         null_distribution, da.Array
