@@ -117,6 +117,14 @@ workflow ops_workflow {
         String segment_cell_memory = "256 GiB"
         String segment_cell_disks = "local-disk 20 HDD"
 
+        # GPUs for segmentation (used by cellpose and stardist), e.g. "nvidia-tesla-t4"
+        Int? segment_nuclei_gpu_count
+        String? segment_nuclei_gpu_type
+        Int? segment_cell_gpu_count
+        String? segment_cell_gpu_type
+        String? nvidia_driver_version
+        String? gpu_docker # image for tasks that use a GPU (e.g. a GPU build); defaults to docker
+
         Int segment_overlap_cpu = 16
         String segment_overlap_memory = "32 GiB"
         String segment_overlap_disks = "local-disk 20 HDD"
@@ -206,6 +214,9 @@ workflow ops_workflow {
 
 
     String output_stripped = sub(output_directory, "/+$", "") + "/"
+    String segment_gpu_docker = select_first([gpu_docker, docker])
+    # cromwell hack: Cromwell can't find unset optional inputs inside a nested scatter
+    String features_extra_arguments_ = select_first([features_extra_arguments, ""])
     String segment_directory = output_stripped + segment_suffix
     String segment_overlap_meta_directory = output_stripped + segment_overlap_meta_suffix
     String segment_overlap_label_directory = output_stripped + segment_overlap_label_suffix
@@ -282,59 +293,121 @@ workflow ops_workflow {
             String register_pheno_to_pheno_image_pattern = if(length(times)>1) then image_pattern_after_registration else phenotype_image_pattern
 
             if(run_nuclei_segmentation) {
-                call tasks.segment_nuclei {
-                    input:
-                        images = register_pheno_to_pheno_output_url,
-                        image_pattern = register_pheno_to_pheno_image_pattern,
-                        method = nuclei_segmentation,
-                        groupby=groupby,
-                        dapi_channel = phenotype_dapi_channel,
-                        output_directory=segment_directory,
-                        model_dir=model_dir,
-                        subset = group,
-                        extra_arguments=nuclei_segmentation_extra_arguments,
-                        force = force_segment_nuclei,
-                        docker=docker,
-                        zones = zones,
-                        preemptible = preemptible,
-                        aws_queue_arn = aws_queue_arn,
-                        disks = segment_nuclei_disks,
-                        memory = segment_nuclei_memory,
-                        cpu = segment_nuclei_cpu,
-                        max_retries = max_retries
+                if(!defined(segment_nuclei_gpu_count)) {
+                    call tasks.segment_nuclei {
+                        input:
+                            images = register_pheno_to_pheno_output_url,
+                            image_pattern = register_pheno_to_pheno_image_pattern,
+                            method = nuclei_segmentation,
+                            groupby=groupby,
+                            dapi_channel = phenotype_dapi_channel,
+                            output_directory=segment_directory,
+                            model_dir=model_dir,
+                            subset = group,
+                            extra_arguments=nuclei_segmentation_extra_arguments,
+                            force = force_segment_nuclei,
+                            docker=docker,
+                            zones = zones,
+                            preemptible = preemptible,
+                            aws_queue_arn = aws_queue_arn,
+                            disks = segment_nuclei_disks,
+                            memory = segment_nuclei_memory,
+                            cpu = segment_nuclei_cpu,
+                            max_retries = max_retries
+                    }
                 }
+                if(defined(segment_nuclei_gpu_count)) {
+                    call tasks.segment_nuclei_gpu {
+                        input:
+                            images = register_pheno_to_pheno_output_url,
+                            image_pattern = register_pheno_to_pheno_image_pattern,
+                            method = nuclei_segmentation,
+                            groupby=groupby,
+                            dapi_channel = phenotype_dapi_channel,
+                            output_directory=segment_directory,
+                            model_dir=model_dir,
+                            subset = group,
+                            extra_arguments=nuclei_segmentation_extra_arguments,
+                            force = force_segment_nuclei,
+                            docker=segment_gpu_docker,
+                            zones = zones,
+                            preemptible = preemptible,
+                            aws_queue_arn = aws_queue_arn,
+                            disks = segment_nuclei_disks,
+                            memory = segment_nuclei_memory,
+                            cpu = segment_nuclei_cpu,
+                            gpu_count = select_first([segment_nuclei_gpu_count]),
+                            gpu_type = segment_nuclei_gpu_type,
+                            nvidia_driver_version = nvidia_driver_version,
+                            max_retries = max_retries
+                    }
+                }
+                String nuclei_label_url = select_first([segment_nuclei.output_url, segment_nuclei_gpu.output_url])
             }
             if(run_cell_segmentation) {
-                call tasks.segment_cell {
-                    input:
-                        images = register_pheno_to_pheno_output_url,
-                        image_pattern = register_pheno_to_pheno_image_pattern,
-                        method = cell_segmentation_method,
-                        groupby=groupby,
-                        dapi_channel = phenotype_dapi_channel,
-                        cyto_channel=phenotype_cyto_channel,
-                        nuclei_label=select_first([segment_nuclei.output_url]),
-                        threshold=segment_cell_threshold,
-                        threshold_correction_factor = segment_cell_threshold_correction_factor,
-                        output_directory=segment_directory,
-                        model_dir=model_dir,
-                        subset = group,
-                        extra_arguments=cell_segmentation_extra_arguments,
-                        force = force_segment_cell,
-                        docker=docker,
-                        zones = zones,
-                        preemptible = preemptible,
-                        aws_queue_arn = aws_queue_arn,
-                        disks = segment_cell_disks,
-                        memory = segment_cell_memory,
-                        cpu = segment_cell_cpu,
-                        max_retries = max_retries
+                if(!defined(segment_cell_gpu_count)) {
+                    call tasks.segment_cell {
+                        input:
+                            images = register_pheno_to_pheno_output_url,
+                            image_pattern = register_pheno_to_pheno_image_pattern,
+                            method = cell_segmentation_method,
+                            groupby=groupby,
+                            dapi_channel = phenotype_dapi_channel,
+                            cyto_channel=phenotype_cyto_channel,
+                            nuclei_label=select_first([nuclei_label_url]),
+                            threshold=segment_cell_threshold,
+                            threshold_correction_factor = segment_cell_threshold_correction_factor,
+                            output_directory=segment_directory,
+                            model_dir=model_dir,
+                            subset = group,
+                            extra_arguments=cell_segmentation_extra_arguments,
+                            force = force_segment_cell,
+                            docker=docker,
+                            zones = zones,
+                            preemptible = preemptible,
+                            aws_queue_arn = aws_queue_arn,
+                            disks = segment_cell_disks,
+                            memory = segment_cell_memory,
+                            cpu = segment_cell_cpu,
+                            max_retries = max_retries
+                    }
                 }
+                if(defined(segment_cell_gpu_count)) {
+                    call tasks.segment_cell_gpu {
+                        input:
+                            images = register_pheno_to_pheno_output_url,
+                            image_pattern = register_pheno_to_pheno_image_pattern,
+                            method = cell_segmentation_method,
+                            groupby=groupby,
+                            dapi_channel = phenotype_dapi_channel,
+                            cyto_channel=phenotype_cyto_channel,
+                            nuclei_label=select_first([nuclei_label_url]),
+                            threshold=segment_cell_threshold,
+                            threshold_correction_factor = segment_cell_threshold_correction_factor,
+                            output_directory=segment_directory,
+                            model_dir=model_dir,
+                            subset = group,
+                            extra_arguments=cell_segmentation_extra_arguments,
+                            force = force_segment_cell,
+                            docker=segment_gpu_docker,
+                            zones = zones,
+                            preemptible = preemptible,
+                            aws_queue_arn = aws_queue_arn,
+                            disks = segment_cell_disks,
+                            memory = segment_cell_memory,
+                            cpu = segment_cell_cpu,
+                            gpu_count = select_first([segment_cell_gpu_count]),
+                            gpu_type = segment_cell_gpu_type,
+                            nvidia_driver_version = nvidia_driver_version,
+                            max_retries = max_retries
+                    }
+                }
+                String cell_label_url = select_first([segment_cell.output_url, segment_cell_gpu.output_url])
 
                 if(match_segmentation_labels && run_nuclei_segmentation) {
                     call tasks.segment_overlap {
                         input:
-                            labels=select_all([segment_cell.output_url]),
+                            labels=select_all([cell_label_url]),
                             label_pattern=image_pattern_after_registration,
                             meta_output_directory=segment_overlap_meta_directory,
                             label_output_directory=segment_overlap_label_directory,
@@ -350,7 +423,7 @@ workflow ops_workflow {
                             max_retries = max_retries
                     }
                 }
-                String segment_cell_url = select_first([segment_overlap.label_output_url, segment_cell.output_url])
+                String segment_cell_url = select_first([segment_overlap.label_output_url, cell_label_url])
                 call tasks.find_objects as find_objects_cell {
                     input:
                         labels= segment_cell_url,
@@ -477,7 +550,7 @@ workflow ops_workflow {
                         label_type='nuclei',
                         reference_time=reference_phenotype_time,
                         output_directory=register_pheno_to_pheno_qc_directory,
-                        labels=select_first([segment_nuclei.output_url]),
+                        labels=select_first([nuclei_label_url]),
                         subset = group,
                         groupby=groupby,
                         force = force_register_pheno_to_pheno_qc,
@@ -496,7 +569,7 @@ workflow ops_workflow {
                 input:
                     fixed=select_first([iss_url]),
                     fixed_channel=iss_dapi_channel,
-                    moving_label=if(match_segmentation_labels) then select_all([segment_cell.output_url, segment_cell_url]) else  select_all([segment_cell.output_url]), # 2nd directory overrides 1st
+                    moving_label=if(match_segmentation_labels) then select_all([cell_label_url, segment_cell_url]) else  select_all([cell_label_url]), # 2nd directory overrides 1st
                     moving=select_all([register_pheno_to_pheno_output_url]),
                     moving_image_pattern=register_pheno_to_pheno_image_pattern,
                     fixed_image_pattern=iss_image_pattern,
@@ -521,7 +594,7 @@ workflow ops_workflow {
             if(run_nuclei_segmentation) {
                 call tasks.find_objects as find_objects_nuclei {
                     input:
-                        labels=segment_nuclei.output_url,
+                        labels=nuclei_label_url,
                         label_pattern=image_pattern_after_registration,
                         suffix="nuclei",
                         output_directory=nuclei_objects_directory,
@@ -669,7 +742,7 @@ workflow ops_workflow {
         if (defined(phenotype_nuclei_features)) {
 
             Array[String] phenotype_nuclei_features_ = select_first([phenotype_nuclei_features])
-            # cromwell hack
+           # cromwell hack: Cromwell can't find unset optional inputs inside a nested scatter
             Int features_nuclei_min_area_ = select_first([features_nuclei_min_area, -1])
             Int features_nuclei_max_area_ = select_first([features_nuclei_max_area, -1])
             scatter (index in range(length(phenotype_nuclei_features_))) {
@@ -683,8 +756,8 @@ workflow ops_workflow {
                         nuclei_features = phenotype_nuclei_features_[index],
                         nuclei_min_area = features_nuclei_min_area_,
                         nuclei_max_area = features_nuclei_max_area_,
-                        features_extra_arguments=features_extra_arguments,
-                        labels = select_all([segment_nuclei.output_url]),
+                        features_extra_arguments=features_extra_arguments_,
+                        labels = select_all([nuclei_label_url]),
                         model_dir=model_dir,
                         groupby=groupby,
                         output_directory=nuclei_features_directory + '-' + index,
@@ -705,7 +778,7 @@ workflow ops_workflow {
         if (defined(phenotype_cell_features)) {
 
             Array[String] phenotype_cell_features_ = select_first([phenotype_cell_features])
-            # cromwell hack
+            # cromwell hack: Cromwell can't find unset optional inputs inside a nested scatter
             Int features_cell_min_area_ = select_first([features_cell_min_area, -1])
             Int features_cell_max_area_ = select_first([features_cell_max_area, -1])
             scatter (index in range(length(phenotype_cell_features_))) {
@@ -718,8 +791,8 @@ workflow ops_workflow {
                         cell_features = phenotype_cell_features_[index],
                         cell_min_area = features_cell_min_area_,
                         cell_max_area = features_cell_max_area_,
-                        features_extra_arguments=features_extra_arguments,
-                        labels=if(match_segmentation_labels) then select_all([segment_nuclei.output_url, segment_cell_url]) else select_all([segment_cell_url]),
+                        features_extra_arguments=features_extra_arguments_,
+                        labels=if(match_segmentation_labels) then select_all([nuclei_label_url, segment_cell_url]) else select_all([segment_cell_url]),
                         model_dir=model_dir,
                         groupby=groupby,
                         output_directory=cell_features_directory + '-' + index,
@@ -740,7 +813,7 @@ workflow ops_workflow {
         if (defined(phenotype_cytosol_features)) {
 
             Array[String] phenotype_cytosol_features_ = select_first([phenotype_cytosol_features])
-            # cromwell hack
+            # cromwell hack: Cromwell can't find unset optional inputs inside a nested scatter
             Int features_cytosol_min_area_ = select_first([features_cytosol_min_area, -1])
             Int features_cytosol_max_area_ = select_first([features_cytosol_max_area, -1])
             scatter (index in range(length(phenotype_cytosol_features_))) {
@@ -753,8 +826,8 @@ workflow ops_workflow {
                         cytosol_features = phenotype_cytosol_features_[index],
                         cytosol_min_area = features_cytosol_min_area_,
                         cytosol_max_area = features_cytosol_max_area_,
-                        labels = if(match_segmentation_labels) then select_all([segment_nuclei.output_url, segment_cell_url]) else select_all([segment_cell_url]),
-                        features_extra_arguments=features_extra_arguments,
+                        labels = if(match_segmentation_labels) then select_all([nuclei_label_url, segment_cell_url]) else select_all([segment_cell_url]),
+                        features_extra_arguments=features_extra_arguments_,
                         model_dir=model_dir,
                         groupby=groupby,
                         output_directory=cytosol_features_directory + '-' + index,
@@ -797,8 +870,8 @@ workflow ops_workflow {
 
     }
     output {
-        Array[String?] segment_nuclei_output_url = segment_nuclei.output_url
-        Array[String?] segment_cell_output_url = segment_cell.output_url
+        Array[String?] segment_nuclei_output_url = nuclei_label_url
+        Array[String?] segment_cell_output_url = cell_label_url
         Array[String?] segment_overlap_output_url = segment_overlap.label_output_url
         Array[String?] register_iss_t0_output_url = register_iss_t0.moving_output_url
         Array[String?] register_pheno_to_iss_output_url = register_pheno_to_iss.moving_output_url

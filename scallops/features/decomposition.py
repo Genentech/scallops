@@ -12,6 +12,33 @@ logger = logging.getLogger("scallops")
 
 
 class PCA:
+    """Principal component analysis for in-memory or dask arrays.
+
+    Uses scikit-learn's PCA for NumPy arrays and dask-ml's PCA for dask arrays, or
+    incremental PCA (fit in batches) when ``batch_size`` is given. With a GPU, the cuML
+    equivalents are used. After fitting, ``components_``, ``mean_``,
+    ``explained_variance_`` and ``explained_variance_ratio_`` hold the fitted values.
+
+    :param n_components: Number of PCA components.
+    :param batch_size: Batch size for incremental PCA. If None, fit on all data at once.
+    :param gpu: Whether to use GPU. If None, use a GPU when PyTorch reports CUDA is
+        available.
+    :param whiten: Whether to use whitening.
+    :param progress: Whether to show progress bar for incremental PCA.
+    :param random_state: Random seed.
+    :param kwargs: Additional kwargs to pass to PCA.
+
+    :example:
+
+        .. code-block:: python
+
+            from scallops.features.decomposition import PCA
+
+            pca = PCA(n_components=50)
+            pca.fit(adata.X)
+            X_pca = pca.transform(adata.X)
+    """
+
     def __init__(
         self,
         n_components: int | float | None = None,
@@ -22,16 +49,6 @@ class PCA:
         random_state: int | None = 239753,
         **kwargs,
     ):
-        """Embed data using PCA
-
-        :param n_components: Number of PCA components.
-        :param batch_size: Batch size for incremental PCA.
-        :param gpu: Whether to use GPU.
-        :param whiten: Whether to use whitening.
-        :param progress: Whether to show progress bar for incremental PCA.
-        :param random_state: Random seed.
-        :param kwargs: Additional kwargs to pass to PCA.
-        """
         self.n_components = n_components
         self.batch_size = batch_size
         self.gpu = gpu
@@ -154,7 +171,7 @@ class PCA:
 
         :param X: Data to project.
         :param y: Not used, present for API consistency by convention.
-        :param components_chunksize: Chunk size for components_ when using dask
+        :param components_chunksize: Chunk size for ``components_`` when using dask
         :return: Projection of data
         """
 

@@ -47,12 +47,12 @@ workflow pert_map_workflow {
         String? similarity_matrix_extra_arguments
 
         # recall - skipped unless ground truth is supplied
-        Array[String] recall_ground_truth_corum = ["xxx"]
+        Array[String] recall_ground_truth_corum = []
         Array[Float] recall_threshold = [0.99, 0.95, 0.01, 0.05]
         String? recall_extra_arguments
 
         # enrichment - skipped unless at least one GMT is supplied
-        Array[String] enrichment_sets = ["xxx"]
+        Array[String] enrichment_sets = []
         String? enrichment_extra_arguments
 
         # force

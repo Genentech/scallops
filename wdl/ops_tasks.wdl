@@ -107,6 +107,74 @@ task segment_nuclei {
     }
 }
 
+# Same as segment_nuclei, but requests a GPU (WDL 1.0 can't add runtime keys conditionally)
+task segment_nuclei_gpu {
+    input {
+        String? method
+        String images
+        String? image_pattern
+        Array[String] groupby
+        Int? dapi_channel
+        String output_directory
+        String subset
+        Boolean? force
+        String model_dir
+        String? extra_arguments
+        String docker
+        String zones
+        Int preemptible
+        String aws_queue_arn
+        Int cpu
+        String disks
+        String memory
+        Int max_retries
+        Int gpu_count
+        String? gpu_type
+        String? nvidia_driver_version
+    }
+
+    command <<<
+        set -ex
+
+        export SCALLOPS_MODEL_DIR="~{model_dir}"
+
+        scallops segment nuclei \
+        --images "~{images}" \
+        ~{"--method " + method} \
+        --groupby ~{sep=" " groupby} \
+        ~{if defined(image_pattern) then '--image-pattern "' + image_pattern + '"' else ''} \
+        ~{'--dapi-channel ' + dapi_channel} \
+        --output "~{output_directory}" \
+        --subset ~{subset} \
+        ~{if defined(extra_arguments) then extra_arguments else ''} \
+        ~{true="--force" false="" force}
+    >>>
+
+    output {
+        String output_url = "~{output_directory}"
+
+    }
+
+    runtime {
+        docker:docker
+        disks: disks
+        zones: zones
+        memory: memory
+        cpu : cpu
+        preemptible: preemptible
+        queueArn: aws_queue_arn
+        maxRetries : max_retries
+        # Each backend reads its own GPU keys. Cromwell rejects an undefined gpuCount,
+        # so these keys live only in the GPU tasks, not in the CPU tasks.
+        gpu: true # miniwdl, Cromwell
+        gpuCount: gpu_count # Cromwell (GCP, AWS Batch)
+        gpuType: gpu_type # Cromwell (GCP)
+        nvidiaDriverVersion: nvidia_driver_version # Cromwell (PAPI v2)
+        acceleratorCount: gpu_count # AWS HealthOmics
+        acceleratorType: gpu_type # AWS HealthOmics
+    }
+}
+
 task segment_cell {
     input {
         String? method
@@ -171,6 +239,85 @@ task segment_cell {
         preemptible: preemptible
         queueArn: aws_queue_arn
         maxRetries : max_retries
+    }
+}
+
+# Same as segment_cell, but requests a GPU (WDL 1.0 can't add runtime keys conditionally)
+task segment_cell_gpu {
+    input {
+        String? method
+        String images
+        String? image_pattern
+        Array[String] groupby
+        Int? dapi_channel
+        Array[Int] cyto_channel
+        Int? chunks
+        String? nuclei_label
+        String? threshold
+        Float? threshold_correction_factor
+        String output_directory
+        String model_dir
+        String subset
+        String? extra_arguments
+        Boolean? force
+
+        String docker
+        String zones
+        Int preemptible
+        String aws_queue_arn
+        Int cpu
+        String disks
+        String memory
+        Int max_retries
+        Int gpu_count
+        String? gpu_type
+        String? nvidia_driver_version
+    }
+
+    command <<<
+        set -ex
+
+        export SCALLOPS_MODEL_DIR="~{model_dir}"
+
+        scallops segment cell \
+        --images "~{images}" \
+        --groupby ~{sep=" " groupby} \
+        ~{if defined(image_pattern) then '--image-pattern "' + image_pattern + '"' else ''} \
+        ~{'--dapi-channel ' + dapi_channel} \
+        ~{if length(cyto_channel)>0 then '--cyto-channel' else ''} ~{sep=" " cyto_channel} \
+        ~{"--nuclei-label " + nuclei_label} \
+        ~{"--method " + method} \
+        --output "~{output_directory}" \
+        --subset ~{subset} \
+        ~{'--threshold ' + threshold} \
+        ~{'--threshold-correction-factor ' + threshold_correction_factor} \
+        ~{'--chunks ' + chunks} \
+        ~{if defined(extra_arguments) then extra_arguments else ''} \
+        ~{true="--force" false="" force}
+    >>>
+
+    output {
+        String output_url = "~{output_directory}"
+
+    }
+
+    runtime {
+        docker:docker
+        disks: disks
+        zones: zones
+        memory: memory
+        cpu : cpu
+        preemptible: preemptible
+        queueArn: aws_queue_arn
+        maxRetries : max_retries
+        # Each backend reads its own GPU keys. Cromwell rejects an undefined gpuCount,
+        # so these keys live only in the GPU tasks, not in the CPU tasks.
+        gpu: true # miniwdl, Cromwell
+        gpuCount: gpu_count # Cromwell (GCP, AWS Batch)
+        gpuType: gpu_type # Cromwell (GCP)
+        nvidiaDriverVersion: nvidia_driver_version # Cromwell (PAPI v2)
+        acceleratorCount: gpu_count # AWS HealthOmics
+        acceleratorType: gpu_type # AWS HealthOmics
     }
 }
 
