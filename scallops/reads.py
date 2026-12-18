@@ -2394,7 +2394,7 @@ def _em_prepare(
         w = _correct_channel_crosstalk_median(x.reshape(-1, n_c))
         resid = np.abs(w / np.diag(w)[:, np.newaxis] - np.eye(n_c)).max()
         if resid > xtalk_tol:
-            logger.info(f"Correcting residual crosstalk ({resid:.2f}) in the spots")
+            logger.debug(f"Correcting residual crosstalk ({resid:.2f}) in the spots")
             xtalk = w
             x = x @ w.T
     gain = _em_cycle_gain(x)
@@ -2745,7 +2745,7 @@ def fit_base_mixture(
         keep = (dominant <= fit_max_base_fraction) | (np.rint(dominant * T) < min_count)
         n_drop = int((~keep).sum())
         if n_drop and keep.sum() >= max(10 * B, 100):
-            logger.info(
+            logger.debug(
                 f"Dropping {n_drop:,} of {len(keep):,} fit reads with one base in "
                 f"more than {fit_max_base_fraction:.0%} of cycles"
             )
@@ -3181,7 +3181,7 @@ def _fit_base_mixture_phasing(args: dict) -> dict:
             break
         prev = (model, total, n_confident)
         total = new
-        logger.info(
+        logger.debug(
             f"Carryover round {i + 1}: phasing {total[0]:.4f}, "
             f"pre-phasing {total[1]:.4f}"
         )
@@ -3705,7 +3705,7 @@ def _select_fit_peak_quantile(
                 **{**quick, "n_threads": n_threads},
             )
         except Exception as e:  # e.g. too few fit reads at a high quantile
-            logger.info(f"fit_peak_quantile={q}: fit failed ({e})")
+            logger.debug(f"fit_peak_quantile={q}: fit failed ({e})")
             return None
         calls = decode_mixture(score_spots, model=m, n_threads=n_threads)["barcode"]
         return calls.isin(tset).to_numpy(dtype=np.float32) - np.float32(
@@ -3718,7 +3718,7 @@ def _select_fit_peak_quantile(
             continue
         x[q] = r
         n_t, n_d = int((r > 0).sum()), int((r < 0).sum())
-        logger.info(
+        logger.debug(
             f"fit_peak_quantile={q}: {n_t:,} whitelist and {n_d:,} decoy matches "
             f"of {len(score_idx):,} reads"
         )
@@ -3928,7 +3928,7 @@ def _search_phasing(
     )
     est = est_model.get("phasing")
     if est is None or est[0] + est[1] <= 0:
-        logger.info("phasing='search': no carryover estimated; not correcting it")
+        logger.debug("phasing='search': no carryover estimated; not correcting it")
         return None, dict(estimate=(0.0, 0.0), multiplier=None, scores={})
     p, q_ = float(est[0]), float(est[1])
     x = {1.0: _score_reads(context, est_model, n_threads)}
@@ -3945,7 +3945,9 @@ def _search_phasing(
                 **{**quick, "phasing": (k * p, k * q_), "n_threads": n_threads},
             )
         except Exception as e:
-            logger.info(f"phasing='search': fit at {k} times the estimate failed ({e})")
+            logger.debug(
+                f"phasing='search': fit at {k} times the estimate failed ({e})"
+            )
             return None
         return _score_reads(context, m, n_threads)
 
@@ -3956,7 +3958,7 @@ def _search_phasing(
     se = float(np.sqrt(np.square(x[best] - x[1.0]).sum()))
     chosen = best if scores[best] - scores[1.0] > _PHASING_SEARCH_Z * se else 1.0
     for k, v in scores.items():
-        logger.info(
+        logger.debug(
             f"phasing='search': {k} x ({p:.4f}, {q_:.4f}) scored {v:,.0f}"
             f" ({v - scores[1.0]:+,.0f})"
         )
