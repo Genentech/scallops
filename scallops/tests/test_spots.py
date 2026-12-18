@@ -1,9 +1,15 @@
+import itertools
+
 import dask.array as da
+import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from scipy.stats import chi2
 
+from scallops.datasets._registry import cache_dir
+from scallops.reads import correct_mismatches, make_decoy_barcodes
 from scallops.spots import (
     _chunk_neighbors,
     _find_peaks,
@@ -16,9 +22,14 @@ from scallops.spots import (
     _suppress_points,
     chastity,
     find_peaks,
+    peak_thresholds_from_reads,
+    select_threshold_from_decoys,
     std,
+    thresholds_from_decoys,
     transform_log,
 )
+
+DATA_DIR = cache_dir()
 
 
 @pytest.mark.cli_spot
@@ -520,3 +531,941 @@ def test_find_peaks_deep_rounds_inside_image(fake_spotiflow, monkeypatch, chunke
     data = da.from_array(image, chunks=(1, 1, 64, 32)) if chunked else image
     result = _find_peaks_deep(xr.DataArray(data, dims=("t", "c", "y", "x")))
     assert _spot_positions(result) == [[21, 32]]
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_single_barcode():
+    """With a one-barcode library, the decoy estimate counts library matches as the
+    pipeline does, corrections included."""
+    rng = np.random.default_rng(0)
+    library = np.array(["ACGTACGTAC"])
+    reads = _random_barcodes(rng, 2000, 10)
+    chars = np.array([list(library[0])] * 200)
+    chars[np.arange(200), rng.integers(0, 10, 200)] = rng.choice(list("ACGT"), 200)
+    reads = np.concatenate([reads, ["".join(c) for c in chars]])
+    df = pd.DataFrame({"barcode": reads, "peak": rng.random(len(reads))})
+    expected = correct_mismatches(
+        df, pd.DataFrame({"barcode": library}), n_mismatches=1
+    )["barcode_match"].sum()
+    # one barcode has no permutations to make decoys from, so give some
+    decoys = ["TTGGCCAATT", "GATCGATCGA", "CCAATTGGCA"]
+    thresholds = thresholds_from_decoys(df, library, decoys=decoys, n_mismatches=1)
+    assert expected > 200 * 0.7  # most reads with an error are corrected
+    assert thresholds["library_matches"].iloc[0] == expected
+
+
+@pytest.mark.basecalls
+def test_peak_thresholds_from_reads():
+    df = pd.read_csv(f"{DATA_DIR}/process_fig4/10X_A1_Tile-102.reads.csv")
+    df["Q_mean"] = df["Q_min"].apply(lambda p: -10 * np.log10(p + 1e-6))
+    df_cutoff = peak_thresholds_from_reads(df)
+    cutoff = df_cutoff.iloc[0]["threshold"]
+    assert abs(cutoff - 50) < 1
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize(
+    "Q_mean,warns", [(0.0, True), (100.0, True), (np.arange(100.0) + 11, False)]
+)
+def test_peak_thresholds_from_reads_good_share_warning(caplog, Q_mean, warns):
+    df = pd.DataFrame({"peak": np.arange(100.0), "Q_mean": Q_mean})
+    with caplog.at_level("WARNING", logger="scallops"):
+        peak_thresholds_from_reads(df)
+    assert ("cannot separate good from bad reads" in caplog.text) == warns
+
+
+def _random_barcodes(rng, n, length):
+    return np.array(["".join(b) for b in rng.choice(list("ACGT"), size=(n, length))])
+
+
+def _reads_with_noise(rng, library, n_real, n_noise, error_rate=0.0):
+    """Real reads of library barcodes (bright) plus noise spots with random
+    sequences whose peaks overlap the real reads' low end."""
+    length = len(library[0])
+    real = rng.choice(library, n_real)
+    if error_rate > 0:
+        chars = np.array([list(b) for b in real])
+        errors = rng.random(chars.shape) < error_rate
+        chars[errors] = rng.choice(list("ACGT"), errors.sum())
+        real = np.array(["".join(c) for c in chars])
+    df = pd.DataFrame(
+        {
+            "barcode": np.concatenate([real, _random_barcodes(rng, n_noise, length)]),
+            "peak": np.concatenate(
+                [rng.uniform(40, 1000, n_real), rng.exponential(20, n_noise)]
+            ),
+            "noise": np.repeat([False, True], [n_real, n_noise]),
+        }
+    )
+    return df
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_mismatches", [0, 1])
+def test_thresholds_from_decoys(n_mismatches):
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    df = _reads_with_noise(rng, library, 20_000, 100_000, error_rate=0.01)
+    thresholds = thresholds_from_decoys(df, library, n_mismatches=n_mismatches)
+    assert thresholds["threshold"].is_monotonic_increasing
+    best = select_threshold_from_decoys(
+        thresholds, max_false_match_rate=0.01, criterion="overall"
+    )
+    assert best is not None
+    assert best["false_match_rate_upper"] <= 0.01
+    assert (
+        thresholds["false_match_rate_upper"] >= thresholds["false_match_rate"]
+    ).all()
+    # the estimate agrees with the true share of library matches from noise spots
+    match = df["barcode"].isin(library)
+    if n_mismatches > 0:
+        match = correct_mismatches(
+            df, pd.DataFrame({"barcode": library}), n_mismatches=n_mismatches
+        )["barcode_match"]
+    for _, row in thresholds.iloc[::40].iterrows():
+        kept = (df["peak"] > row["threshold"]) & match
+        true_rate = df.loc[kept, "noise"].mean()
+        assert row["library_matches"] == kept.sum()
+        assert abs(row["false_match_rate"] - true_rate) < max(0.5 * true_rate, 0.002)
+    # the lowest threshold reaching the target is selected
+    ok = thresholds["false_match_rate_upper"] <= 0.01
+    assert best["threshold"] == thresholds.loc[ok, "threshold"].min()
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_mismatches", [0, 1])
+def test_thresholds_from_decoys_dask(n_mismatches):
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 1000, 10))
+    df = _reads_with_noise(rng, library, 5_000, 20_000, error_rate=0.01)
+    expected = thresholds_from_decoys(df, library, n_mismatches=n_mismatches)
+    actual = thresholds_from_decoys(
+        dd.from_pandas(df, npartitions=4), library, n_mismatches=n_mismatches
+    )
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_more_decoys_without_correction():
+    """Without mismatch correction, the default makes 10 times as many decoys as
+    library barcodes, giving about 10 times as many decoy matches, the same estimate,
+    and a tighter upper bound than as many decoys as library barcodes."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    df = _reads_with_noise(rng, library, 20_000, 100_000)
+    default = thresholds_from_decoys(df, library).iloc[0]
+    few = thresholds_from_decoys(df, library, decoys=make_decoy_barcodes(library)).iloc[
+        0
+    ]
+    assert default["decoy_matches"] > 7 * few["decoy_matches"]
+    assert default["false_match_rate"] == pytest.approx(
+        few["false_match_rate"], rel=0.3
+    )
+    gap = default["false_match_rate_upper"] / default["false_match_rate"]
+    assert gap < few["false_match_rate_upper"] / few["false_match_rate"]
+
+
+@pytest.mark.basecalls
+def test_default_decoys_capped_by_room():
+    """Without mismatch correction, no more decoys than half the room surely left by
+    the library; with it, as many as library barcodes."""
+    from scallops.spots import _default_decoys
+
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 200, 6))  # 4096 sequences
+    free = 4**6 - len(library) * (1 + 6 * 3)
+    assert len(_default_decoys(library, 0, 0)) <= max(len(library), free // 2)
+    assert len(_default_decoys(library, 1, 0)) == len(library)
+    big = np.unique(_random_barcodes(rng, 1000, 12))
+    assert len(_default_decoys(big, 0, 0)) == 10 * len(big)
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_dispersion_poisson():
+    """Uniformly random junk follows the chance model: dispersion about 1, so the
+    upper bound is the Poisson one."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    df = _reads_with_noise(rng, library, 20_000, 100_000)
+    thresholds = thresholds_from_decoys(df, library)
+    assert (thresholds["decoy_dispersion"] >= 1).all()
+    assert (thresholds["decoy_dispersion"].iloc[:150] < 1.2).all()
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("seed", range(4))
+def test_thresholds_from_decoys_dispersion_clumped(seed):
+    """Low-complexity junk clumps its false matches on a few sequences: the
+    dispersion is above 1, and the widened upper bound covers the true false match
+    rate, which the estimate alone may not."""
+    rng = np.random.default_rng(seed)
+    library = np.unique(_random_barcodes(rng, 5000, 9))
+    df = _reads_with_junk_pile(rng, library, 9000, 4000)
+    first = thresholds_from_decoys(df, library).iloc[0]
+    assert first["decoy_dispersion"] > 2
+    poisson_upper = (
+        chi2.ppf(0.95, 2 * (first["decoy_matches"] + 1))
+        / 2
+        * first["false_match_rate"]
+        / first["decoy_matches"]
+    )
+    assert first["false_match_rate_upper"] > poisson_upper
+    truth = df.loc[df["barcode"].isin(library), "noise"].mean()
+    assert first["false_match_rate_upper"] >= truth
+
+
+def test_decoy_dispersion():
+    """Pearson dispersion per threshold, computed from the matches above it."""
+    from scallops.spots import _decoy_dispersion
+
+    rng = np.random.default_rng(0)
+    weight = rng.uniform(0.5, 2, 50)
+    decoy = rng.integers(0, 50, 400)
+    peak = rng.random(400)
+    thresholds = np.array([-np.inf, 0.3, 0.9, 2.0])
+    actual = _decoy_dispersion(peak, decoy, weight, thresholds)
+    for t, value in zip(thresholds, actual):
+        counts = np.bincount(decoy[peak > t], minlength=50)
+        if counts.sum() == 0:
+            assert value == 1
+            continue
+        mu = counts.sum() * weight / weight.sum()
+        expected = max(((counts - mu) ** 2 / mu).sum() / 49, 1)
+        assert value == pytest.approx(expected)
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_first_row_keeps_all_reads():
+    """The first row (threshold -inf) counts every read, including reads tied at the
+    lowest peak, and is selected when all reads reach the target."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 1000, 10))
+    df = pd.DataFrame({"barcode": rng.choice(library, 500), "peak": 1.0})
+    thresholds = thresholds_from_decoys(df, library)
+    first = thresholds.iloc[0]
+    assert np.isneginf(first["threshold"]) and np.isnan(first["quantile"])
+    assert first["library_matches"] == 500
+    assert thresholds.iloc[1]["library_matches"] == 0  # peak > min(peak)
+    assert select_threshold_from_decoys(thresholds).name == 0
+
+
+def _reads_with_junk_pile(rng, library, n_real, n_junk):
+    """Bright real reads (some with errors) plus a pile of dim junk spots, mostly
+    low-complexity, whose few library matches are by chance."""
+    length = len(library[0])
+    real = rng.choice(library, n_real)
+    chars = np.array([list(b) for b in real])
+    errors = rng.random(chars.shape) < 0.02
+    chars[errors] = rng.choice(list("ACGT"), errors.sum())
+    junk = []
+    for u in rng.random(n_junk):
+        if u < 0.75:  # one or two bases
+            bases = rng.choice(list("ACGT"), 2, replace=False)
+            junk.append("".join(rng.choice(bases, length, p=[0.8, 0.2])))
+        else:
+            junk.append("".join(rng.choice(list("ACGT"), length)))
+    return pd.DataFrame(
+        {
+            "barcode": np.concatenate([["".join(c) for c in chars], junk]),
+            "peak": np.concatenate(
+                [
+                    rng.lognormal(np.log(300), 0.7, n_real),
+                    rng.lognormal(np.log(15), 0.6, n_junk),
+                ]
+            ),
+            "noise": np.repeat([False, True], [n_real, n_junk]),
+        }
+    )
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_local_cuts_junk_pile():
+    """The overall rate tolerates a small pile of dim junk; the local rate cuts it,
+    keeping nearly all real matches, and the discarded matches are mostly false."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 5000, 9))
+    df = _reads_with_junk_pile(rng, library, 9000, 4000)
+    match = df["barcode"].isin(library).to_numpy()
+    real = match & ~df["noise"].to_numpy()
+
+    local = thresholds_from_decoys(df, library)
+    # the junk is low-complexity, so its false matches clump on a few sequences and
+    # the estimate is noisy (about 1% here, truly 0.7%; upper bound about 2.3%, as the
+    # false library matches clump as well): use a 3% target
+    overall = select_threshold_from_decoys(
+        local, criterion="overall", max_false_match_rate=0.03
+    )
+    assert np.isneginf(overall["threshold"])
+
+    best = select_threshold_from_decoys(local)
+    assert best["local_false_match_rate"] <= 0.05
+    kept = df["peak"].to_numpy() > best["threshold"]
+    assert (kept & real).sum() / real.sum() > 0.99
+    true_rate = df.loc[kept & match, "noise"].mean()
+    assert true_rate < 0.25 * df.loc[match, "noise"].mean()
+    assert best["false_match_rate_below"] > 0.25
+    # the local rate falls with the threshold (up to small changes in the scaling,
+    # which follows the base composition of the reads above the threshold)
+    rate = local["local_false_match_rate"].dropna().to_numpy()
+    assert (np.diff(rate) <= 1e-2 * rate[:-1]).all()
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_rate_below():
+    """false_match_rate_below is the estimate for the library matches the threshold
+    discards: all matches minus the kept ones."""
+    rng = np.random.default_rng(1)
+    library = np.unique(_random_barcodes(rng, 5000, 9))
+    df = _reads_with_junk_pile(rng, library, 3000, 2000)
+    thresholds = thresholds_from_decoys(df, library)
+    first = thresholds.iloc[0]
+    assert np.isnan(first["false_match_rate_below"])  # nothing discarded
+    # false library matches per decoy match, with no filter; the scaling below a
+    # threshold follows the base composition of the reads there, so it differs
+    # slightly
+    ratio = (
+        first["false_match_rate"] * first["library_matches"] / first["decoy_matches"]
+    )
+    for _, row in thresholds.iloc[10::50].iterrows():
+        n_library = first["library_matches"] - row["library_matches"]
+        n_decoy = first["decoy_matches"] - row["decoy_matches"]
+        assert n_library > 0
+        assert row["false_match_rate_below"] == pytest.approx(
+            ratio * n_decoy / n_library, rel=0.05
+        )
+    # high for the junk pile, low once it includes many real reads
+    assert thresholds["false_match_rate_below"].iloc[10] > 0.5
+    assert thresholds["false_match_rate_below"].iloc[-1] < 0.1
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_exact_matches_only():
+    """With one-mismatch correction, a partition whose reads all match the library
+    exactly has nothing to correct."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 1000, 10))
+    exact = pd.DataFrame({"barcode": library[:200], "peak": np.arange(200.0)})
+    thresholds = thresholds_from_decoys(exact, library, n_mismatches=1)
+    assert thresholds["library_matches"].iloc[0] == 200
+    # one dask partition with only exact matches, one with noise
+    noise = _reads_with_noise(rng, library, 0, 2000)[["barcode", "peak"]]
+    df = pd.concat([exact, noise], ignore_index=True)
+    expected = thresholds_from_decoys(df, library, n_mismatches=1)
+    actual = thresholds_from_decoys(
+        dd.from_pandas(df, npartitions=1).repartition(divisions=[0, 200, len(df) - 1]),
+        library,
+        n_mismatches=1,
+    )
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_reads", [500, 2000, 10_000])
+@pytest.mark.parametrize("length", [8, 10])
+def test_thresholds_from_decoys_local_noise_only(n_reads, length):
+    """Every library match is false: above the last decoy match the local rate is 0,
+    but too few matches support it, so no threshold is selected."""
+    rng = np.random.default_rng(n_reads + length)
+    library = np.unique(_random_barcodes(rng, 3000, length))
+    df = _reads_with_noise(rng, library, 0, n_reads)
+    thresholds = thresholds_from_decoys(df, library)
+    assert select_threshold_from_decoys(thresholds) is None
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_selected_meets_target():
+    """The selected row meets the target by both the local rate and the upper bound
+    on the rate of all kept matches."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 5000, 9))
+    df = _reads_with_junk_pile(rng, library, 9000, 4000)
+    thresholds = thresholds_from_decoys(df, library)
+    best = select_threshold_from_decoys(thresholds)
+    assert best["local_false_match_rate"] <= 0.05
+    assert best["false_match_rate_upper"] <= 0.05
+    below = thresholds[thresholds["threshold"] < best["threshold"]]
+    assert not (
+        (below["local_false_match_rate"] <= 0.05)
+        & (below["false_match_rate_upper"] <= 0.05)
+    ).any()
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_nonfinite_peak():
+    """Reads without a finite peak are left out."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 1000, 10))
+    df = _reads_with_noise(rng, library, 2000, 5000)
+    expected = thresholds_from_decoys(df, library)
+    extra = pd.DataFrame(
+        {"barcode": library[:3], "peak": [np.nan, np.inf, -np.inf], "noise": False}
+    )
+    actual = thresholds_from_decoys(pd.concat([df, extra]), library)
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_thresholds_from_decoys_column(use_dask):
+    """Thresholding another column gives the same result as that column named peak,
+    whatever the peak column holds."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 1000, 10))
+    df = _reads_with_noise(rng, library, 2000, 5000)
+    expected = thresholds_from_decoys(df, library, n_mismatches=1)
+    other = df.rename(columns={"peak": "Q_min"}).assign(peak=rng.random(len(df)))
+    if use_dask:
+        other = dd.from_pandas(other, npartitions=3)
+    actual = thresholds_from_decoys(other, library, n_mismatches=1, column="Q_min")
+    pd.testing.assert_frame_equal(actual, expected)
+    with pytest.raises(ValueError, match="must not be 'barcode'"):
+        thresholds_from_decoys(df, library, column="barcode")
+
+
+def _reads_with_two_junks(rng, library):
+    """Real reads (bright, confident) plus two kinds of junk with random sequences:
+    dim spots called confidently, and bright spots called ambiguously, so neither
+    score alone removes both."""
+    length = len(library[0])
+    n_real, n_dim, n_ambiguous = 6000, 3000, 3000
+    real = rng.choice(library, n_real)
+    junk = _random_barcodes(rng, n_dim + n_ambiguous, length)
+    return pd.DataFrame(
+        {
+            "barcode": np.concatenate([real, junk]),
+            "peak": np.concatenate(
+                [
+                    rng.uniform(50, 1000, n_real),
+                    rng.uniform(1, 40, n_dim),
+                    rng.uniform(50, 1000, n_ambiguous),
+                ]
+            ),
+            "Q_min": np.concatenate(
+                [
+                    rng.uniform(20, 40, n_real),
+                    rng.uniform(20, 40, n_dim),
+                    rng.uniform(0, 15, n_ambiguous),
+                ]
+            ),
+            "noise": np.repeat([False, True], [n_real, n_dim + n_ambiguous]),
+        }
+    )
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_grid_blocks():
+    """Each block of the grid is the thresholds of the reads above its cut alone; the
+    first block keeps all reads."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 2000, 8))
+    df = _reads_with_two_junks(rng, library)
+    grid = thresholds_from_decoys(
+        df, library, column="Q_min", filter_column="peak", filter_quantiles=[0.3, 0.6]
+    )
+    assert len(grid) == 3 * 200
+    blocks = [b for _, b in grid.groupby("filter_threshold", sort=True)]
+    assert np.isneginf(blocks[0]["filter_threshold"].iloc[0])
+    assert np.isnan(blocks[0]["filter_quantile"].iloc[0])
+    cut = blocks[2]["filter_threshold"].iloc[0]
+    assert cut == df["peak"].quantile(0.6)
+    for block, kept in ((blocks[0], df), (blocks[2], df[df["peak"] > cut])):
+        expected = thresholds_from_decoys(kept, library, column="Q_min")
+        actual = block.drop(columns=["filter_threshold", "filter_quantile"])
+        pd.testing.assert_frame_equal(actual.reset_index(drop=True), expected)
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_grid_dask():
+    """A dask data frame gives the same grid."""
+    rng = np.random.default_rng(1)
+    library = np.unique(_random_barcodes(rng, 2000, 8))
+    df = _reads_with_two_junks(rng, library)
+    kw = dict(column="Q_min", filter_column="peak", filter_quantiles=[0.5])
+    expected = thresholds_from_decoys(df, library, **kw)
+    actual = thresholds_from_decoys(dd.from_pandas(df, npartitions=3), library, **kw)
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.basecalls
+def test_select_threshold_from_decoys_grid():
+    """With junk that each score misses alone, the grid keeps nearly all real matches
+    at the target, which neither score alone can."""
+    rng = np.random.default_rng(2)
+    library = np.unique(_random_barcodes(rng, 2000, 8))
+    df = _reads_with_two_junks(rng, library)
+    match = df["barcode"].isin(library).to_numpy()
+    real = match & ~df["noise"].to_numpy()
+    grid = thresholds_from_decoys(df, library, column="Q_min", filter_column="peak")
+    selected = select_threshold_from_decoys(
+        grid, max_false_match_rate=0.01, criterion="overall"
+    )
+    assert selected["filter_threshold"] > 1 and selected["threshold"] > 0
+    kept = (df["peak"] > selected["filter_threshold"]) & (
+        df["Q_min"] > selected["threshold"]
+    )
+    kept = kept.to_numpy()
+    assert (kept & real).sum() / real.sum() > 0.9
+    assert df.loc[kept & match, "noise"].mean() < 0.01
+    for column in ("peak", "Q_min"):  # each score alone keeps far fewer real matches
+        alone = select_threshold_from_decoys(
+            thresholds_from_decoys(df, library, column=column),
+            max_false_match_rate=0.01,
+            criterion="overall",
+        )
+        n_alone = 0 if alone is None else alone["library_matches"]
+        assert n_alone < 0.5 * (kept & real).sum()
+
+
+def test_thresholds_from_decoys_grid_errors():
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 100, 8))
+    df = _reads_with_two_junks(rng, library)
+    with pytest.raises(ValueError, match="must differ"):
+        thresholds_from_decoys(df, library, filter_column="peak")
+    with pytest.raises(ValueError, match="must not be 'barcode'"):
+        thresholds_from_decoys(df, library, filter_column="barcode")
+    with pytest.raises(ValueError, match=r"in \[0, 1\]"):
+        thresholds_from_decoys(
+            df, library, column="Q_min", filter_column="peak", filter_quantiles=[2]
+        )
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_ties_not_decoy_matches():
+    """A read the library leaves uncorrected because it ties between two library
+    barcodes is not corrected to a decoy instead."""
+    library = np.array(["AAAAAAAA", "AAAAAACC"])  # 2 apart
+    read = "AAAAAAAC"  # 1 from both: a tie
+    decoy = "AAAAATAC"  # 1 from the read, 2 from both library barcodes
+    # few reads, so the decoy they would match is not dropped as an outlier
+    df = pd.DataFrame({"barcode": [read] * 3 + list(library), "peak": 1.0})
+    thresholds = thresholds_from_decoys(
+        df, library, decoys=[decoy, "TTTTTTTT"], n_mismatches=1
+    )
+    assert thresholds["library_matches"].iloc[0] == 2
+    assert thresholds["decoy_matches"].iloc[0] == 0
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_mismatches", [0, 1])
+def test_thresholds_from_decoys_unbiased_dense_library(n_mismatches):
+    """On noise, where every library match is false, the estimated number of false
+    matches equals the number of library matches, also with mismatch correction in a
+    dense library, where decoys collect fewer corrected reads than library barcodes."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 5000, 9))
+    n = 100_000 if n_mismatches else 400_000
+    df = pd.DataFrame({"barcode": _random_barcodes(rng, n, 9), "peak": rng.random(n)})
+    first = thresholds_from_decoys(df, library, n_mismatches=n_mismatches).iloc[0]
+    assert first["false_match_rate"] == pytest.approx(1, abs=0.07)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_mismatches", [0, 1])
+@pytest.mark.parametrize("read_skew", [0.25, 0.55])
+def test_thresholds_from_decoys_unbiased_skewed_composition(n_mismatches, read_skew):
+    """The estimate stays unbiased when the library and the junk reads favor some
+    bases: library and decoy barcodes are weighted by how likely junk reads with the
+    junk's base composition are to match them."""
+    rng = np.random.default_rng(1)
+
+    def skewed(n, top):
+        p = [top] + [(1 - top) / 3] * 3
+        return np.array(["".join(r) for r in rng.choice(list("ACGT"), (n, 9), p=p)])
+
+    library = np.unique(skewed(5000, 0.55))
+    n = 200_000
+    df = pd.DataFrame({"barcode": skewed(n, read_skew), "peak": rng.random(n)})
+    first = thresholds_from_decoys(df, library, n_mismatches=n_mismatches).iloc[0]
+    assert first["false_match_rate"] == pytest.approx(1, abs=0.07)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_mismatches", [0, 1])
+@pytest.mark.parametrize("dim_skew", [0.5, 0.1])
+def test_thresholds_from_decoys_unbiased_composition_varies_with_peak(
+    n_mismatches, dim_skew
+):
+    """The overall and local estimates stay unbiased when the junk's base composition
+    changes with peak (dim spots called mostly as one base, or rarely): pooled over
+    peaks, the junk's bases are not independent across positions, so the
+    composition is estimated in bins of peak, and the local rate is fitted as
+    non-increasing in peak rather than from separate fits of library and decoy match
+    rates, which the composition can push the wrong way."""
+    rng = np.random.default_rng(2)
+    letters = np.array(list("ACGT"))
+    p = [0.55] + [0.15] * 3
+    library = np.unique(["".join(r) for r in rng.choice(letters, (5000, 9), p=p)])
+    n = 300_000
+    peak = rng.random(n)
+    top = (dim_skew + (0.25 - dim_skew) * peak)[:, None]  # share of A, by peak
+    u = rng.random((n, 9))
+    codes = np.where(
+        u < top, 0, 1 + np.minimum(((u - top) / ((1 - top) / 3)).astype(int), 2)
+    )
+    df = pd.DataFrame({"barcode": ["".join(r) for r in letters[codes]], "peak": peak})
+    thresholds = thresholds_from_decoys(df, library, n_mismatches=n_mismatches)
+    # every library match is false
+    assert thresholds["false_match_rate"].iloc[0] == pytest.approx(1, abs=0.07)
+    middle = thresholds.iloc[20:160]  # thresholds keeping enough reads
+    assert middle["false_match_rate"].to_numpy() == pytest.approx(1, abs=0.1)
+    assert middle["local_false_match_rate"].to_numpy() == pytest.approx(1, abs=0.15)
+    assert select_threshold_from_decoys(thresholds) is None
+
+
+@pytest.mark.basecalls
+def test_select_threshold_from_decoys_invalid_arguments():
+    library = ["ACGTACGT", "TTGGCCAA"]
+    df = pd.DataFrame({"barcode": library, "peak": [1.0, 2.0]})
+    thresholds = thresholds_from_decoys(df, library)
+    with pytest.raises(ValueError, match="criterion"):
+        select_threshold_from_decoys(thresholds, criterion="Local")
+    with pytest.raises(ValueError, match="max_false_match_rate"):
+        select_threshold_from_decoys(thresholds, max_false_match_rate=0)
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("length", [6, 10, 30])
+def test_one_mismatch_matcher_equals_brute_force(length):
+    """The one-mismatch index corrects exactly as the nearest-neighbor search."""
+    from scallops.spots import _fit_matcher, _match_indices
+
+    rng = np.random.default_rng(length)
+    library = _random_barcodes(rng, 400, length)
+    # crowd the library: barcodes one mismatch from others, so ties are common
+    chars = np.array([list(b) for b in library[:200]])
+    chars[np.arange(200), rng.integers(0, length, 200)] = rng.choice(list("ACGT"), 200)
+    library = np.unique(np.concatenate([library, ["".join(c) for c in chars]]))
+    reads = rng.choice(library, 5000)
+    chars = np.array([list(b) for b in reads])
+    n_errors = rng.integers(0, 4, len(reads))
+    for i in range(3):
+        rows = np.flatnonzero(n_errors > i)
+        chars[rows, rng.integers(0, length, len(rows))] = rng.choice(
+            list("ACGTN"), len(rows)
+        )
+    reads = np.concatenate(
+        [["".join(c) for c in chars], _random_barcodes(rng, 1000, length)]
+    )
+    called = np.unique(reads).astype(object)
+    # positions may include barcodes that are not matched (as for decoy sets)
+    subset = library[::2]
+    for barcodes, positions in [(library, library), (subset, library)]:
+        positions = pd.Index(positions)
+        fast, fast_near = _match_indices(
+            called, _fit_matcher(barcodes, 1, 1), positions, 1, 1
+        )
+        brute, brute_near = _match_indices(
+            called, _fit_matcher(barcodes, 1, 1, fast=False), positions, 1, 1
+        )
+        np.testing.assert_array_equal(fast, brute)
+        np.testing.assert_array_equal(fast_near, brute_near)
+        assert (fast >= 0).sum() > len(np.intersect1d(called, barcodes))  # corrected
+        assert not (fast_near & (fast >= 0)).any()
+        if len(barcodes) == len(library):  # the crowded library has ties
+            assert fast_near.any()
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_overmatched_decoy(caplog):
+    """A decoy matched by many more reads than chance allows is named in a warning,
+    and its matches are still counted."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    df = _reads_with_noise(rng, library, 20_000, 100_000)
+    decoys = make_decoy_barcodes(library)
+    expected = thresholds_from_decoys(df, library, decoys=decoys)
+    extra = pd.DataFrame(
+        {"barcode": decoys[0], "peak": rng.uniform(40, 1000, 300), "noise": False}
+    )
+    with caplog.at_level("WARNING", logger="scallops"):
+        actual = thresholds_from_decoys(pd.concat([df, extra]), library, decoys=decoys)
+    assert decoys[0] in caplog.text
+    assert actual["decoy_matches"].iloc[0] == expected["decoy_matches"].iloc[0] + 300
+    assert actual["false_match_rate"].iloc[0] > expected["false_match_rate"].iloc[0]
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_overmatched_decoy_with_errors(caplog):
+    """Reads one error from a decoy match it only after mismatch correction; the
+    decoy is still named in the warning and its matches counted."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    df = _reads_with_noise(rng, library, 20_000, 100_000)
+    decoys = make_decoy_barcodes(library)
+    expected = thresholds_from_decoys(df, library, decoys=decoys, n_mismatches=1)
+    decoy = decoys[0]
+    chars = np.array([list(decoy)] * 300)
+    position = rng.integers(0, len(decoy), len(chars))
+    chars[np.arange(len(chars)), position] = [
+        rng.choice([b for b in "ACGT" if b != decoy[p]]) for p in position
+    ]
+    extra = pd.DataFrame(
+        {
+            "barcode": ["".join(c) for c in chars],
+            "peak": rng.uniform(40, 1000, len(chars)),
+            "noise": False,
+        }
+    )
+    assert not extra["barcode"].eq(decoy).any()
+    with caplog.at_level("WARNING", logger="scallops"):
+        actual = thresholds_from_decoys(
+            pd.concat([df, extra]), library, decoys=decoys, n_mismatches=1
+        )
+    assert decoy in caplog.text
+    added = actual["decoy_matches"].iloc[0] - expected["decoy_matches"].iloc[0]
+    # most are corrected to the decoy; the rest are ties with other decoys
+    assert added > 200
+
+
+def _barcodes_min_distance(rng, n, length, min_distance):
+    """Random barcodes at least `min_distance` mismatches apart, chosen greedily."""
+    chosen = np.empty((0, length), dtype="<U1")
+    while len(chosen) < n:
+        candidate = rng.choice(list("ACGT"), length)
+        if len(chosen) == 0 or (chosen != candidate).sum(axis=1).min() >= min_distance:
+            chosen = np.vstack([chosen, candidate])
+    return np.array(["".join(c) for c in chosen])
+
+
+@pytest.mark.basecalls
+def test_library_min_distance():
+    from scallops.spots import _library_min_distance
+
+    rng = np.random.default_rng(0)
+    spaced = _barcodes_min_distance(rng, 200, 8, 3)
+    assert _library_min_distance(spaced) == 3
+    assert _library_min_distance(spaced, cap=2) == 2
+    assert _library_min_distance(np.array(["AAAA", "AACC"])) == 2
+    assert _library_min_distance(np.array(["AAAA", "AAAC"])) == 1
+    assert _library_min_distance(np.array(["AAAA"])) == 3
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("n_mismatches", [0, 1])
+def test_default_decoys_as_far_as_library(n_mismatches):
+    """Decoys are as far from the library as library barcodes are from each other,
+    so they cannot collect reads with two errors that library barcodes cannot."""
+    from scallops.spots import _default_decoys
+
+    rng = np.random.default_rng(0)
+    library = _barcodes_min_distance(rng, 300, 10, 3)
+    decoys = _default_decoys(library, n_mismatches, 0)
+    assert len(decoys) >= len(library)
+    lib = np.array([list(b) for b in library])
+    for decoy in decoys[:500]:
+        assert (lib != np.array(list(decoy))).sum(axis=1).min() >= 3
+    # random barcodes have pairs 2 apart (or closer): decoys need only be 2 away
+    close = np.unique(_random_barcodes(rng, 3000, 10))
+    close_codes = np.array([list(b) for b in close])
+    d = _default_decoys(close, n_mismatches, 0)[:200]
+    assert min((close_codes != np.array(list(x))).sum(axis=1).min() for x in d) == 2
+
+
+@pytest.mark.basecalls
+@pytest.mark.parametrize("min_distance", [1, 2])
+def test_spaced_decoys(min_distance):
+    """Spaced decoys have as many library barcodes near them as library barcodes
+    have, are no closer to the library or each other than library barcodes are to
+    each other, are no simpler than the library, and are deterministic."""
+    from scallops.spots import (
+        _barcode_alphabet,
+        _complexity,
+        _encode_alphabet,
+        _neighbor_counts,
+        _neighbor_counts_codes,
+        _spaced_decoys,
+    )
+
+    rng = np.random.default_rng(0)
+    if min_distance == 1:
+        library = np.unique(_random_barcodes(rng, 3000, 9))
+    else:
+        library = _barcodes_min_distance(rng, 1500, 9, 2)
+    decoys = _spaced_decoys(library, 0)
+    assert len(decoys) == len(library)
+    assert len(set(decoys)) == len(decoys) and not set(decoys) & set(library)
+    assert (decoys == _spaced_decoys(library, 0)).all()
+    alphabet = _barcode_alphabet(library)
+    lib = _encode_alphabet(library, alphabet)
+    dec = _encode_alphabet(decoys, alphabet)
+    lib_counts = _neighbor_counts(lib, lib, 3).astype(float)
+    lib_counts[:, 0] -= 1
+    assert lib_counts[:, :min_distance].sum() == 0 or min_distance == 1
+    dec_counts = _neighbor_counts(dec, lib, 3)
+    assert dec_counts[:, :min_distance].sum() == 0
+    for d in (min_distance, min_distance + 1):
+        assert dec_counts[:, d].mean() == pytest.approx(
+            lib_counts[:, d].mean(), rel=0.1
+        )
+    if min_distance > 1:
+        within = _neighbor_counts(dec, dec, min_distance - 1)
+        assert (within[:, 0] == 1).all() and within[:, 1:].sum() == 0
+    run_l, top_l = _complexity(lib)
+    run_d, top_d = _complexity(dec)
+    assert run_d.max() <= run_l.max() and top_d.max() <= top_l.max()
+    # packed and per-position counts agree
+    assert (
+        _neighbor_counts(dec[:100], lib, 3) == _neighbor_counts_codes(dec[:100], lib, 3)
+    ).all()
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_min_distance_4():
+    """A library 4 or more apart gets decoys at least as far from it and from each
+    other (_library_min_distance stops at 3)."""
+    from scallops.spots import (
+        _barcode_alphabet,
+        _encode_alphabet,
+        _library_min_distance,
+        _neighbor_counts,
+        _spaced_decoys,
+    )
+
+    rng = np.random.default_rng(0)
+    library = _barcodes_min_distance(rng, 300, 10, 4)
+    assert _library_min_distance(library) == 3  # capped
+    decoys = _spaced_decoys(library, 0)
+    assert len(decoys) > 0 and not set(decoys) & set(library)
+    alphabet = _barcode_alphabet(library)
+    lib = _encode_alphabet(library, alphabet)
+    dec = _encode_alphabet(decoys, alphabet)
+    assert _neighbor_counts(dec, lib, 3).sum() == 0
+    within = _neighbor_counts(dec, dec, 3)
+    assert (within[:, 0] == 1).all() and within[:, 1:].sum() == 0
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_single_barcode():
+    """One library barcode has no spacing to match: no decoys (callers fall back)."""
+    from scallops.spots import _spaced_decoys
+
+    assert len(_spaced_decoys(np.array(["ACGTACGT"]), 0)) == 0
+
+
+@pytest.mark.basecalls
+def test_make_decoy_barcodes_complexity():
+    """Decoys are no simpler than the whitelist: no longer runs, nor more of one
+    base, than any whitelist barcode has (unless match_complexity=False)."""
+    from scallops.reads import _complexity, _encode_alphabet, make_decoy_barcodes
+
+    rng = np.random.default_rng(3)
+    library = np.unique(_random_barcodes(rng, 3000, 10))
+    run, top = _complexity(_encode_alphabet(library, list("ACGT")))
+    library = library[(run <= 3) & (top <= 5)]
+    for kwargs in ({}, dict(match_density=False), dict(min_mismatches=3)):
+        decoys = make_decoy_barcodes(library, seed=0, **kwargs)
+        assert len(decoys) > 0
+        run_d, top_d = _complexity(_encode_alphabet(decoys, list("ACGT")))
+        assert run_d.max() <= 3 and top_d.max() <= 5
+    loose = make_decoy_barcodes(library, seed=0, match_complexity=False)
+    run_d, top_d = _complexity(_encode_alphabet(loose, list("ACGT")))
+    assert run_d.max() > 3 or top_d.max() > 5
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_full_space():
+    """A library that fills its sequence space leaves no room for decoys."""
+    from itertools import product
+
+    from scallops.spots import _spaced_decoys
+
+    library = np.array(["".join(p) for p in product("ACGT", repeat=3)])
+    assert len(_spaced_decoys(library, 0)) == 0
+
+
+@pytest.mark.basecalls
+def test_spaced_decoys_no_simpler_than_library():
+    """A library without long runs gets no decoys with longer runs, even though
+    substitutions into library barcodes can make them."""
+    from scallops.spots import _complexity, _encode_alphabet, _spaced_decoys
+
+    rng = np.random.default_rng(1)
+    library = np.unique(_random_barcodes(rng, 2000, 8))
+    run, _ = _complexity(_encode_alphabet(library, list("ACGT")))
+    library = library[run <= 2]
+    decoys = _spaced_decoys(library, 0)
+    run_d, _ = _complexity(_encode_alphabet(decoys, list("ACGT")))
+    assert run_d.max() <= 2
+
+
+@pytest.mark.basecalls
+def test_default_decoys_beyond_n_mismatches():
+    """Decoys are more than n_mismatches from the library, even when library barcodes
+    are closer to each other; reads matching closer decoys would count as library."""
+    from scallops.spots import _default_decoys
+
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 300, 10))
+    lib = np.array([list(b) for b in library])
+    decoys = _default_decoys(library, 2, 0)
+    assert len(decoys) > 0
+    for decoy in decoys[:200]:
+        assert (lib != np.array(list(decoy))).sum(axis=1).min() >= 3
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_no_decoys(caplog):
+    library = ["".join(p) for p in itertools.product("ACGT", repeat=2)]
+    df = pd.DataFrame({"barcode": library, "peak": np.arange(16.0)})
+    with caplog.at_level("WARNING", logger="scallops"):
+        thresholds = thresholds_from_decoys(df, library)
+    assert "No decoy barcodes" in caplog.text
+    assert np.isnan(thresholds["threshold"]).all()
+    assert select_threshold_from_decoys(thresholds) is None
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_target_not_reached(caplog):
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 8))
+    df = _reads_with_noise(rng, library, 0, 50_000)  # noise only
+    with caplog.at_level("WARNING", logger="scallops"):
+        thresholds = thresholds_from_decoys(df, library)
+        selected = select_threshold_from_decoys(thresholds, max_false_match_rate=0.01)
+    assert "Reads are not filtered by peak" in caplog.text
+    assert selected is None
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_few_reads_at_top(caplog):
+    """A few real reads at the top, above noise that never reaches the target: the
+    estimated rate there is 0, but too few reads show it, so nothing is selected."""
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 3000, 8))
+    noise = _reads_with_noise(rng, library, 0, 1_500)  # top 1% of reads are real
+    real = pd.DataFrame(
+        {"barcode": rng.choice(library, 20), "peak": np.linspace(1000, 1100, 20)}
+    )
+    df = pd.concat([noise, real])
+    thresholds = thresholds_from_decoys(df, library)
+    assert (thresholds["false_match_rate"] == 0).any()  # the old rule picked these
+    for criterion in ["overall", "local"]:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="scallops"):
+            selected = select_threshold_from_decoys(
+                thresholds, max_false_match_rate=0.01, criterion=criterion
+            )
+        assert selected is None
+        assert "Reads are not filtered by peak" in caplog.text
+
+
+@pytest.mark.basecalls
+def test_thresholds_from_decoys_no_library_matches(caplog):
+    rng = np.random.default_rng(0)
+    library = np.unique(_random_barcodes(rng, 100, 10))
+    df = pd.DataFrame({"barcode": ["A" * 10] * 50, "peak": np.arange(50.0)})
+    with caplog.at_level("WARNING", logger="scallops"):
+        thresholds = thresholds_from_decoys(df, library)
+        selected = select_threshold_from_decoys(thresholds)
+    assert "No reads match a library barcode" in caplog.text
+    assert selected is None
+
+
+@pytest.mark.basecalls
+def test_peak_thresholds_from_reads_empty():
+    df = pd.DataFrame({"peak": np.zeros(0), "Q_mean": np.zeros(0)})
+    df_cutoff = peak_thresholds_from_reads(df)
+    assert len(df_cutoff) > 0
+    assert np.isnan(df_cutoff["threshold"]).all()
+    assert (df_cutoff[["tp", "fp", "tn", "fn"]] == 0).all().all()

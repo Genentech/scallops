@@ -435,5 +435,5 @@ def barcodes_arg(parser: ArgContainer, required: bool = True) -> None:
         dest="barcodes",
         required=required,
         help="Path to the barcode CSV file, with a column of barcodes (named "
-        "'barcode', or by `--barcode-col`).",
+        "'barcode', or by `--barcode-col` where the command has it).",
     )
