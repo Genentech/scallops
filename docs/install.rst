@@ -111,7 +111,7 @@ The Dockerfile accepts these build arguments:
      - Default
      - Description
    * - ``BASE_IMAGE``
-     - ``python:3.13-slim-bookworm``
+     - ``python:3.14-slim-trixie``
      - Base image; must provide Python 3.12 or newer
    * - ``TORCH``
      - ``1``
