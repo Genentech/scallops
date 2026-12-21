@@ -4,10 +4,6 @@ Workflow Reference
 
 SCALLOPS provides three end-to-end pipelines written in WDL_ (Workflow Description Language): stitching, OPS, and perturbation map building. These workflows are designed for scalability and reproducibility across various environments, including local machines, cloud infrastructure, and high-performance computing (HPC) clusters.
 
-.. contents:: Table of Contents
-   :local:
-   :depth: 2
-
 --------------------------------------------------------------------------------
 
 Stitching Workflow
@@ -69,8 +65,10 @@ images are grouped by those fields.
       "docker": "ghcr.io/genentech/scallops:<version>"
    }
 
-The example input files on this page omit the workflow name prefix; Cromwell and Terra require it
-(see `Running with miniwdl or Cromwell`_).
+.. note::
+
+   The example input files on this page omit the workflow name prefix; Cromwell and Terra require
+   it (see `Running Workflows`_).
 
 Full Parameter Reference (Advanced)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -178,9 +176,12 @@ Inputs
 Minimal Configuration (Required)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-These are the parameters needed to run the OPS workflow. ``phenotype_dapi_channel``,
-``phenotype_cyto_channel`` and ``reads_labels`` must be given even when only the ISS or only the
-phenotype analysis is run.
+These are the parameters needed to run the OPS workflow.
+
+.. important::
+
+   ``phenotype_dapi_channel``, ``phenotype_cyto_channel`` and ``reads_labels`` must be given even
+   when only the ISS or only the phenotype analysis is run.
 
 With only these inputs, the workflow runs registration, segmentation and spot detection. Read
 calling and the merged outputs also need ``barcodes`` (and usually ``barcode_column``), and
@@ -405,8 +406,9 @@ The ``output_directory`` will contain subdirectories for every major step:
 * ``merge-features/``: **Final Output.** Parquet tables linking cell IDs, barcodes, and phenotypic
   features (written only when ``barcodes`` and at least one ``phenotype_*_features`` are given).
 
-The output folder names can be changed with the ``*_suffix`` inputs. See :ref:`outputs` for the
-contents of each output.
+The output folder names can be changed with the ``*_suffix`` inputs.
+
+.. seealso:: :ref:`outputs` for the contents of each output.
 
 --------------------------------------------------------------------------------
 
@@ -430,100 +432,113 @@ default to ``[]``, which skips the step:
 * ``recall_ground_truth_corum``: one or more CORUM complex files used as ground truth for recall.
 * ``enrichment_sets``: one or more gene set files in GMT format used for enrichment.
 
-See :ref:`pert_map_outputs` for the contents of each output.
+.. seealso:: :ref:`pert_map_outputs` for the contents of each output.
 
 --------------------------------------------------------------------------------
 
-Running on AWS HealthOmics
-==========================
+Running Workflows
+=================
 
-AWS HealthOmics provides a managed service for running bioinformatics workflows at scale. SCALLOPS workflows (WDL) are fully compatible with HealthOmics. We recommend using the ``miniwdl-omics-run`` tool to simplify the submission process.
+The workflows run on any WDL engine. Choose the engine you use:
 
-Prerequisites
--------------
+.. tab-set::
 
-1.  **S3 Buckets:** You must have S3 buckets for inputs (images) and outputs.
-2.  **IAM Role:** An IAM role with permissions to read/write to your S3 buckets and execution permissions for HealthOmics.
-3.  **Docker Images:** The SCALLOPS Docker image must be in Amazon ECR (Elastic Container Registry). You can copy
-    ``ghcr.io/genentech/scallops:<version>`` into your ECR repository.
+   .. tab-item:: miniwdl (local)
 
-Step 1: Configure Input JSON
-----------------------------
-Create a JSON file (e.g., ``ops_input.json``) defining your inputs. Below is a minimal example for the **OPS Workflow**.
+      To run a workflow locally (or on any `miniwdl <https://miniwdl.readthedocs.io/>`__ backend),
+      pass the WDL file and the input JSON:
 
-**Note:** Ensure all S3 paths end with a trailing slash ``/`` if they refer to directories.
+      .. code-block:: bash
 
-.. code-block:: json
+         miniwdl run wdl/ops_workflow.wdl -i ops_input.json
 
-    {
-      "iss_url": "s3://your-bucket/experiment/ISS/stitch.zarr/",
-      "iss_image_pattern": "{plate}-{well}-{t}",
-      "phenotype_url": "s3://your-bucket/experiment/Pheno/stitch.zarr/",
-      "phenotype_image_pattern": "{plate}-{well}-{t}",
+      miniwdl accepts input keys with or without the workflow name prefix.
 
-      "subset": ["A-1", "A-2"],
-      "groupby": ["plate", "well"],
-      "output_directory": "s3://your-output-bucket/results/experiment_name/",
+   .. tab-item:: Cromwell / Terra
 
-      "reference_phenotype_time": "IF",
-      "phenotype_dapi_channel": 4,
-      "phenotype_cyto_channel": [6],
+      Cromwell (including Terra) requires the workflow name prefix on input keys, so write each key
+      as ``<workflow name>.<input name>``, for example ``"ops_workflow.output_directory"`` or
+      ``"stitch_workflow.urls"``.
 
-      "phenotype_nuclei_features": ["intensity_*", "sizeshape", "colocalization_*_*", "spots_1,2,3"],
-      "phenotype_cell_features": ["intensity_*", "sizeshape", "colocalization_*_*", "spots_1,2,3"],
-      "phenotype_cytosol_features": ["intensity_*", "sizeshape", "colocalization_*_*", "spots_1,2,3"],
+      On Terra, import the workflow and set the same inputs in the workflow configuration.
 
-      "barcodes": "s3://your-bucket/library/barcodes.csv",
-      "barcode_column": "opsBarcode",
-      "reads_labels": "cell",
-      "iss_expected_cycles": 7,
-      "reads_bases": "GTAC",
+   .. tab-item:: AWS HealthOmics
 
-      "segment_cell_threshold_correction_factor": 1.0,
-      "cell_segmentation_extra_arguments": "--closing-radius 5",
+      AWS HealthOmics provides a managed service for running bioinformatics workflows at scale.
+      SCALLOPS workflows (WDL) are fully compatible with HealthOmics. We recommend using the
+      ``miniwdl-omics-run`` tool to simplify the submission process.
 
-      "docker": "123456789012.dkr.ecr.us-region-1.amazonaws.com/scallops:latest"
-    }
+      .. rubric:: Prerequisites
 
-Step 2: Run with miniwdl-omics-run
-----------------------------------
-Use the ``miniwdl-omics-run`` utility to submit the workflow. This tool zips your local WDL files
-and their imports, registers them as a HealthOmics workflow, and starts the run.
+      1.  **S3 Buckets:** You must have S3 buckets for inputs (images) and outputs.
+      2.  **IAM Role:** An IAM role with permissions to read/write to your S3 buckets and execution
+          permissions for HealthOmics.
+      3.  **Docker Images:** The SCALLOPS Docker image must be in Amazon ECR (Elastic Container
+          Registry). You can copy ``ghcr.io/genentech/scallops:<version>`` into your ECR repository.
 
-.. code-block:: bash
+      .. rubric:: Step 1: Configure Input JSON
 
-   miniwdl-omics-run \
-     wdl/ops_workflow.wdl \
-     -i ops_input.json \
-     --role-arn arn:aws:iam::123456789012:role/YourHealthOmicsWorkflowRole \
-     --output-uri s3://your-output-bucket/omics-logs/ \
-     --name "OPS_Experiment_Run_01"
+      Create a JSON file (e.g., ``ops_input.json``) defining your inputs. Below is a minimal example
+      for the **OPS Workflow**.
 
-Arguments Explained:
-^^^^^^^^^^^^^^^^^^^^
-* **Workflow File**: Points to the local main WDL file (e.g., ``wdl/ops_workflow.wdl``). It will automatically bundle dependencies like ``ops_tasks.wdl``.
-* **-i**: The input JSON file you created in Step 1.
-* **--role-arn**: The AWS IAM role ARN that HealthOmics assumes to access S3 and CloudWatch.
-* **--output-uri**: The S3 prefix where HealthOmics writes the run outputs (separate from the
-  workflow ``output_directory``).
-* **--name**: A custom name for the run to identify it in the AWS Console.
+      .. important::
 
---------------------------------------------------------------------------------
+         Ensure all S3 paths end with a trailing slash ``/`` if they refer to directories.
 
-Running with miniwdl or Cromwell
-================================
+      .. code-block:: json
 
-To run a workflow locally (or on any `miniwdl <https://miniwdl.readthedocs.io/>`__ backend), pass
-the WDL file and the input JSON:
+          {
+            "iss_url": "s3://your-bucket/experiment/ISS/stitch.zarr/",
+            "iss_image_pattern": "{plate}-{well}-{t}",
+            "phenotype_url": "s3://your-bucket/experiment/Pheno/stitch.zarr/",
+            "phenotype_image_pattern": "{plate}-{well}-{t}",
 
-.. code-block:: bash
+            "subset": ["A-1", "A-2"],
+            "groupby": ["plate", "well"],
+            "output_directory": "s3://your-output-bucket/results/experiment_name/",
 
-   miniwdl run wdl/ops_workflow.wdl -i ops_input.json
+            "reference_phenotype_time": "IF",
+            "phenotype_dapi_channel": 4,
+            "phenotype_cyto_channel": [6],
 
-miniwdl accepts input keys with or without the workflow name prefix. Cromwell (including Terra)
-requires the prefix, so write each key as ``<workflow name>.<input name>``, for example
-``"ops_workflow.output_directory"`` or ``"stitch_workflow.urls"``. On Terra, import the workflow
-and set the same inputs in the workflow configuration.
+            "phenotype_nuclei_features": ["intensity_*", "sizeshape", "colocalization_*_*", "spots_1,2,3"],
+            "phenotype_cell_features": ["intensity_*", "sizeshape", "colocalization_*_*", "spots_1,2,3"],
+            "phenotype_cytosol_features": ["intensity_*", "sizeshape", "colocalization_*_*", "spots_1,2,3"],
+
+            "barcodes": "s3://your-bucket/library/barcodes.csv",
+            "barcode_column": "opsBarcode",
+            "reads_labels": "cell",
+            "iss_expected_cycles": 7,
+            "reads_bases": "GTAC",
+
+            "segment_cell_threshold_correction_factor": 1.0,
+            "cell_segmentation_extra_arguments": "--closing-radius 5",
+
+            "docker": "123456789012.dkr.ecr.us-region-1.amazonaws.com/scallops:latest"
+          }
+
+      .. rubric:: Step 2: Run with miniwdl-omics-run
+
+      Use the ``miniwdl-omics-run`` utility to submit the workflow. This tool zips your local WDL
+      files and their imports, registers them as a HealthOmics workflow, and starts the run.
+
+      .. code-block:: bash
+
+         miniwdl-omics-run \
+           wdl/ops_workflow.wdl \
+           -i ops_input.json \
+           --role-arn arn:aws:iam::123456789012:role/YourHealthOmicsWorkflowRole \
+           --output-uri s3://your-output-bucket/omics-logs/ \
+           --name "OPS_Experiment_Run_01"
+
+      Arguments:
+
+      * **Workflow File**: Points to the local main WDL file (e.g., ``wdl/ops_workflow.wdl``). It will automatically bundle dependencies like ``ops_tasks.wdl``.
+      * **-i**: The input JSON file you created in Step 1.
+      * **--role-arn**: The AWS IAM role ARN that HealthOmics assumes to access S3 and CloudWatch.
+      * **--output-uri**: The S3 prefix where HealthOmics writes the run outputs (separate from the
+        workflow ``output_directory``).
+      * **--name**: A custom name for the run to identify it in the AWS Console.
 
 --------------------------------------------------------------------------------
 

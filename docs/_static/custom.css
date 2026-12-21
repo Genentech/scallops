@@ -1,0 +1,466 @@
+/*
+ * SCALLOPS docs theme, layered on Furo.
+ *
+ * Accents come from the logo (shell yellow, Python blue) and from the fluorescence
+ * channels in the hero micrograph (phenotype magenta). Headings use Bricolage Grotesque
+ * (SIL OFL, see fonts/OFL.txt); body text keeps Furo's system stack.
+ */
+
+@font-face {
+  font-family: "Bricolage Grotesque";
+  src: url("fonts/BricolageGrotesque-wght.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --scl-yellow: #ffda4b;
+  --scl-yellow-deep: #f5c400;
+  --scl-blue: #3773a5;
+  --scl-blue-deep: #2f6493;
+  --scl-magenta: #c8388a;
+  --scl-field: #17130c; /* the micrograph's unlit background */
+
+  --scl-image-stage: var(--scl-magenta);
+  --scl-table-stage: var(--scl-blue);
+  --scl-option-bg: #fff4c7;
+  --scl-option-border: #ecd27a;
+  --scl-sig-bg: #f1f5fa;
+
+  --font-stack--headings: "Bricolage Grotesque", var(--font-stack);
+
+  /* sphinx-design buttons: blue in light mode */
+  --sd-color-primary: var(--scl-blue);
+  --sd-color-primary-highlight: var(--scl-blue-deep);
+  --sd-color-primary-text: #ffffff;
+}
+
+/* Dark mode, both "auto" (follows the OS) and explicit. Kept in sync by hand. */
+@media (prefers-color-scheme: dark) {
+  body:not([data-theme="light"]) {
+    --scl-image-stage: #e868b0;
+    --scl-table-stage: #7fb0dc;
+    --scl-option-bg: #2e2914;
+    --scl-option-border: #5c5020;
+    --scl-sig-bg: #1d232b;
+    --sd-color-primary: var(--scl-yellow);
+    --sd-color-primary-highlight: var(--scl-yellow-deep);
+    --sd-color-primary-text: #1a1c1e;
+  }
+}
+body[data-theme="dark"] {
+  --scl-image-stage: #e868b0;
+  --scl-table-stage: #7fb0dc;
+  --scl-option-bg: #2e2914;
+  --scl-option-border: #5c5020;
+  --scl-sig-bg: #1d232b;
+  --sd-color-primary: var(--scl-yellow);
+  --sd-color-primary-highlight: var(--scl-yellow-deep);
+  --sd-color-primary-text: #1a1c1e;
+}
+
+/* ---------------------------------------------------------------- type */
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+.sidebar-brand-text,
+.rubric {
+  font-family: var(--font-stack--headings);
+}
+
+/* Scale: 2.5 / 1.75 / 1.3 / 1.1 rem */
+.content h1 {
+  font-size: 2.5rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+  margin-bottom: 1.25rem;
+}
+.content h2 {
+  font-size: 1.75rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  margin-top: 2.75rem;
+}
+.content h3 {
+  font-size: 1.3rem;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+  margin-top: 2rem;
+}
+.content h4 {
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+
+/* Keep body copy at a readable measure (Furo's content column is wider). */
+article[role="main"] > section > p,
+article[role="main"] section > p,
+article[role="main"] li > p {
+  max-width: 46rem;
+}
+
+/* ------------------------------------------------------------- sidebar */
+
+.sidebar-logo {
+  max-width: 4.5rem;
+}
+.sidebar-brand {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.75rem;
+  padding: var(--sidebar-item-spacing-vertical) var(--sidebar-item-spacing-horizontal);
+}
+.sidebar-logo-container {
+  margin: 0;
+}
+.sidebar-brand-text {
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-align: left;
+  min-width: 0;
+}
+
+/* Furo's small all-caps headings: set them in sentence case instead. */
+.sidebar-tree .caption,
+.toc-title {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: var(--font-size--small);
+  font-weight: 600;
+}
+
+/* --------------------------------------------------------- API reference */
+
+/* Function signatures: a tinted band with the logo's blue on the left edge. */
+dl.py:not(.field-list) > dt.sig {
+  background: var(--scl-sig-bg);
+  border-left: 3px solid var(--color-brand-primary);
+  border-radius: 0 0.25rem 0.25rem 0;
+  padding: 0.5rem 0.75rem 0.5rem 1rem;
+  text-indent: 0;
+}
+.sig-name.descname {
+  color: var(--color-brand-primary);
+  font-weight: 700;
+}
+.sig-prename.descclassname {
+  color: var(--color-foreground-muted);
+}
+
+/* "Parameters", "Returns" etc. as small headings in sentence case, without colons. */
+dl.field-list > dt,
+dl[class]:not(.option-list):not(.field-list):not(.footnote):not(.glossary):not(.simple)
+  .field-list
+  > dt {
+  text-transform: none;
+  font-family: var(--font-stack--headings);
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+dl.field-list > dt .colon {
+  display: none;
+}
+.rubric,
+dd p.rubric {
+  font-size: 1rem;
+  font-weight: 650;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* -------------------------------------------------------- CLI reference */
+
+/* Option names in argparse output read like keys on the command line. */
+dl.option-list > dt > kbd,
+.content dt > kbd {
+  font-family: var(--font-stack--monospace);
+  font-size: var(--font-size--small);
+  font-weight: 600;
+  background: var(--scl-option-bg);
+  border: 1px solid var(--scl-option-border);
+  border-radius: 0.2rem;
+  box-shadow: none;
+  padding: 0.1em 0.4em;
+  color: var(--color-foreground-primary);
+}
+
+/* ------------------------------------------------------------ code */
+
+.highlight,
+div.highlight pre {
+  border-radius: 0.3rem;
+}
+
+/* ---------------------------------------------------------- landing page */
+
+/* The page title is still "SCALLOPS" for the tab and search; the hero shows the name. */
+section#scallops > h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.hero {
+  position: relative;
+  width: 100%;
+  margin: 0.5rem 0 1.75rem;
+  border-radius: 0.4rem;
+  overflow: hidden;
+  background: var(--scl-field);
+}
+.hero img {
+  display: block;
+  width: 100%;
+  /* hero.jpg is 1200x337; at most 15rem tall it is never upscaled on desktop */
+  height: clamp(13rem, 30vw, 15rem);
+  object-fit: cover;
+  object-position: 50% 30%;
+}
+.hero figcaption {
+  position: absolute;
+  inset: auto 0 0 0;
+  padding: 4rem 1.5rem 1.25rem;
+  background: linear-gradient(to top, rgba(23, 19, 12, 0.92) 30%, rgba(23, 19, 12, 0));
+  color: #fffaf0;
+}
+.hero-name {
+  display: block;
+  font-family: var(--font-stack--headings);
+  font-size: clamp(2.5rem, 7vw, 4.25rem);
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 0.95;
+  color: var(--scl-yellow);
+}
+.hero-expansion {
+  display: block;
+  margin-top: 0.4rem;
+  font-family: var(--font-stack--headings);
+  font-size: clamp(1rem, 2.2vw, 1.3rem);
+  font-weight: 350;
+  letter-spacing: -0.005em;
+}
+.hero-expansion b {
+  font-weight: 700;
+  color: var(--scl-yellow);
+}
+
+.lede {
+  font-size: 1.15rem;
+  line-height: 1.55;
+  max-width: 40rem;
+}
+
+.landing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 1.25rem 0 2rem;
+}
+.landing-actions > p {
+  margin: 0;
+}
+.landing-actions .sd-btn {
+  padding: 0.5rem 1.25rem;
+  font-weight: 600;
+}
+
+/* Pipeline: one line through the stages, magenta while the data are images,
+   blue once they are tables. */
+.content ol.pipeline {
+  --stages: 7;
+  list-style: none;
+  counter-reset: stage;
+  display: grid;
+  grid-template-columns: repeat(var(--stages), minmax(0, 1fr));
+  margin: 1.5rem 0 0.75rem;
+  padding: 0;
+}
+ol.pipeline > li {
+  counter-increment: stage;
+  position: relative;
+  margin: 0;
+  padding: 1.75rem 0.4rem 0 0;
+  hyphens: auto;
+  --stage-color: var(--scl-table-stage);
+}
+ol.pipeline > li:nth-child(-n + 4) {
+  --stage-color: var(--scl-image-stage);
+}
+/* the line */
+ol.pipeline > li::before {
+  content: "";
+  position: absolute;
+  top: 0.55rem;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: var(--stage-color);
+}
+ol.pipeline > li:first-child::before {
+  left: 0.5rem;
+}
+ol.pipeline > li:last-child::before {
+  right: auto;
+  width: 0.5rem;
+}
+/* the stop */
+ol.pipeline > li::after {
+  content: counter(stage);
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1.2rem;
+  height: 1.2rem;
+  border-radius: 50%;
+  background: var(--color-background-primary);
+  border: 3px solid var(--stage-color);
+  box-sizing: border-box;
+  font: 700 0.62rem/0.95rem var(--font-stack);
+  text-align: center;
+  color: var(--color-foreground-primary);
+}
+ol.pipeline > li > p {
+  margin: 0;
+  line-height: 1.3;
+}
+ol.pipeline a {
+  font-family: var(--font-stack--headings);
+  font-weight: 600;
+  font-size: 0.9rem;
+  text-decoration: none;
+  overflow-wrap: normal;
+  word-break: normal;
+  color: var(--color-foreground-primary);
+}
+ol.pipeline a:hover {
+  color: var(--color-brand-primary);
+  text-decoration: underline;
+}
+ol.pipeline code {
+  display: block;
+  margin-top: 0.3rem;
+  width: fit-content;
+  font-size: 0.75rem;
+  color: var(--color-foreground-secondary);
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+p.pipeline-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.75rem;
+  font-size: var(--font-size--small);
+  color: var(--color-foreground-secondary);
+  margin-bottom: 2.5rem;
+}
+.pipeline-legend .images::before,
+.pipeline-legend .tables::before {
+  content: "";
+  display: inline-block;
+  width: 1.25rem;
+  height: 3px;
+  margin-right: 0.5rem;
+  vertical-align: middle;
+  background: var(--scl-image-stage);
+}
+.pipeline-legend .tables::before {
+  background: var(--scl-table-stage);
+}
+
+@media (max-width: 60em) {
+  /* stack the stages vertically, line running down the left */
+  .content ol.pipeline {
+    grid-template-columns: 1fr;
+  }
+  ol.pipeline > li {
+    padding: 0 0 1.1rem 2rem;
+  }
+  ol.pipeline > li::before,
+  ol.pipeline > li:first-child::before,
+  ol.pipeline > li:last-child::before {
+    top: 0;
+    bottom: 0;
+    left: 0.5rem;
+    right: auto;
+    width: 3px;
+    height: auto;
+  }
+  ol.pipeline > li:first-child::before {
+    top: 0.5rem;
+  }
+  ol.pipeline > li:last-child::before {
+    bottom: auto;
+    height: 0.5rem;
+  }
+  ol.pipeline code {
+    display: inline;
+    margin: 0 0 0 0.5rem;
+  }
+}
+
+.landing-columns.sd-container-fluid {
+  margin-top: 2rem;
+  padding-left: 0;
+  padding-right: 0;
+}
+.landing-columns .rubric {
+  font-size: 1.2rem;
+  margin: 0;
+}
+.landing-columns p {
+  margin-top: 0.4rem;
+}
+
+/* ------------------------------------------------------- notebook gallery */
+
+.sd-card {
+  border-color: var(--color-background-border);
+  box-shadow: none !important;
+}
+.sd-card:hover {
+  border-color: var(--color-brand-primary);
+}
+.sd-card .sd-card-title {
+  font-family: var(--font-stack--headings);
+  font-weight: 650;
+  font-size: 1.1rem;
+}
+.sd-card-img-top {
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: white;
+  border-bottom: 1px solid var(--color-background-border);
+}
+
+/* ---------------------------------------------------------- accessibility */
+
+a:focus-visible,
+.sd-btn:focus-visible,
+.sd-card:focus-within {
+  outline: 2px solid var(--color-brand-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

@@ -136,7 +136,7 @@ def pairwise_channel_scatter_plot(
                 # Show the plot
                 plt.show()
 
-       2. Generate a pairwise channel scatter plot with colors by their base calls
+        2. Generate a pairwise channel scatter plot with colors by their base calls
 
             .. code-block:: python
 

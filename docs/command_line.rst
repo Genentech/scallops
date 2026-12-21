@@ -287,17 +287,24 @@ objective. Example::
 * ``channels`` maps each channel name to its ``m``, ``ty``, and ``tx``, or to ``same_as`` naming another channel
   whose values it reuses. Names are matched to ``--alignment-correction-channel-order`` ignoring case.
 
-To build a parameter file, stitch without one so that the values are estimated (see below), then copy the ``m``,
-``ty``, and ``tx`` of each channel from the per-image record into the file.
+.. tip::
+
+   To build a parameter file, stitch without one so that the values are estimated (see below), then copy the
+   ``m``, ``ty``, and ``tx`` of each channel from the per-image record into the file.
 
 Estimation
 ^^^^^^^^^^
 
 Requested channels without values in the parameter file (or all of them, if no file is given) are estimated from
-the tiles of each stitched image (e.g. a well). The reference channel must be a nuclear stain such as DAPI: nuclei
-are found on it, and each channel's offset is measured from its average image around the nuclei. Up to 100 valid
-tiles are sampled at random across the four quadrants of the well (interior tiles only for wells with more than
-100 tiles), and the median of the per-tile values is used. An estimate fails its quality checks when:
+the tiles of each stitched image (e.g. a well).
+
+.. important::
+
+   The reference channel must be a nuclear stain such as DAPI.
+
+Nuclei are found on the reference channel, and each channel's offset is measured from its average image around
+the nuclei. Up to 100 valid tiles are sampled at random across the four quadrants of the well (interior tiles only
+for wells with more than 100 tiles), and the median of the per-tile values is used. An estimate fails its quality checks when:
 
 * fewer than 20 tiles, or fewer than half of the tiles tried, give a valid estimate;
 * the 95% bootstrap uncertainty of the correction at the tile corners is more than 0.5 px; or
