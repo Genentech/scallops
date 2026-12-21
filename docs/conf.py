@@ -71,7 +71,7 @@ intersphinx_mapping = dict(
     scipy=("https://docs.scipy.org/doc/scipy/", None),
     seaborn=("https://seaborn.pydata.org/", None),
     skimage=("https://scikit-image.org/docs/stable/", None),
-    sklearn=("https://scikit-learn.org/dev/", None),
+    sklearn=("https://scikit-learn.org/stable/", None),
     xarray=("https://docs.xarray.dev/en/stable/", None),
     zarr=("https://zarr.readthedocs.io/en/stable/", None),
 )

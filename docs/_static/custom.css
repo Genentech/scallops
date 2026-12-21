@@ -146,7 +146,6 @@ dl.py:not(.field-list) > dt.sig {
   border-radius: 0 0.25rem 0.25rem 0;
   padding: 0.5rem 0.75rem 0.5rem 1rem;
   text-indent: 0;
-  padding-left: 1rem;
 }
 .sig-name.descname {
   color: var(--color-brand-primary);
@@ -212,7 +211,7 @@ section#scallops > h1 {
   padding: 0;
   border: 0;
   overflow: hidden;
-  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }
 
@@ -285,7 +284,6 @@ section#scallops > h1 {
    blue once they are tables. */
 .content ol.pipeline {
   --stages: 7;
-  --image-stages: 4;
   list-style: none;
   counter-reset: stage;
   display: grid;
