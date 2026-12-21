@@ -243,7 +243,7 @@ def _infer_positions(exp, max_workers: int = -1) -> dict[str, list[int]]:
 
         arr //= np.median(np.abs(np.diff(arr, axis=0)), axis=0)
         changespp = np.where(np.abs(np.diff(arr[:, 1])) > 10)[0] + 1
-        ranges = (
+        ranges: list[tuple[int, ...]] = (
             [(0, changespp[0])]
             + list(zip(changespp, changespp[1:]))
             + [(changespp[-1],)]

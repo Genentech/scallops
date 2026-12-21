@@ -5,9 +5,24 @@ Installation
 
 PyPI Release
 =========================
-SCALLOPS requires Python 3.12 or newer. Install it using your favorite environment manager::
+SCALLOPS requires Python 3.12 or newer. Install it using your favorite environment manager:
 
-    pip install scallops
+.. tab-set::
+   :sync-group: installer
+
+   .. tab-item:: pip
+      :sync: pip
+
+      .. code-block:: bash
+
+         pip install scallops
+
+   .. tab-item:: uv
+      :sync: uv
+
+      .. code-block:: bash
+
+         uv pip install scallops
 
 Optional features are available as extras:
 
@@ -28,9 +43,24 @@ Optional features are available as extras:
    * - ``ufish``
      - U-FISH spot detection (the ``spots`` feature in ``scallops features``)
 
-For example::
+For example:
 
-    pip install "scallops[cellpose,napari]"
+.. tab-set::
+   :sync-group: installer
+
+   .. tab-item:: pip
+      :sync: pip
+
+      .. code-block:: bash
+
+         pip install "scallops[cellpose,napari]"
+
+   .. tab-item:: uv
+      :sync: uv
+
+      .. code-block:: bash
+
+         uv pip install "scallops[cellpose,napari]"
 
 
 Developer Instructions
@@ -45,29 +75,67 @@ Developer Instructions
 
     cd scallops
 
-3. Create a new environment using venv, uv, mamba, conda or your preferred tool::
+3. Create and activate a new environment using your preferred tool:
 
-    mamba create --name scallops python=3.14
+   .. tab-set::
+      :sync-group: installer
 
-4. Activate the environment::
+      .. tab-item:: venv
+         :sync: pip
 
-    mamba activate scallops
+         .. code-block:: bash
 
-5. Install SCALLOPS in editable mode with the test and development tools::
+            python3 -m venv .venv
+            source .venv/bin/activate
 
-    pip install -r requirements.txt -e ".[test,dev]"
+      .. tab-item:: uv
+         :sync: uv
 
-6. Install the pre-commit hooks (Ruff and mypy)::
+         .. code-block:: bash
+
+            uv venv --python 3.14
+            source .venv/bin/activate
+
+      .. tab-item:: mamba / conda
+         :sync: conda
+
+         .. code-block:: bash
+
+            mamba create --name scallops python=3.14
+            mamba activate scallops
+
+4. Install SCALLOPS in editable mode with the test and development tools:
+
+   .. tab-set::
+      :sync-group: installer
+
+      .. tab-item:: pip
+         :sync: pip
+
+         .. code-block:: bash
+
+            pip install -r requirements.txt -e ".[test,dev]"
+
+      .. tab-item:: uv
+         :sync: uv
+
+         .. code-block:: bash
+
+            uv pip install -r requirements.txt -e ".[test,dev]"
+
+5. Install the pre-commit hooks (Ruff and mypy)::
 
     pre-commit install
 
-7. Run the tests. Test data is downloaded automatically on the first run::
+6. Run the tests. Test data is downloaded automatically on the first run::
 
     pytest -n auto
 
-Installing in editable mode compiles the Cython extension
-``scallops.segmentation._propagate``. If you change ``_propagate.pyx`` or ``heap.pxd``,
-run ``pip install -e .`` again to rebuild it.
+.. tip::
+
+   Installing in editable mode compiles the Cython extension
+   ``scallops.segmentation._propagate``. If you change ``_propagate.pyx`` or ``heap.pxd``,
+   run ``pip install -e .`` again to rebuild it.
 
 Docker
 ======
@@ -98,8 +166,10 @@ Build the CPU image from the repository root::
 
     docker build --platform linux/amd64 -t scallops .
 
-The version is computed from the git tags by ``setuptools_scm``, so build from a git
-checkout (the ``.git`` directory must be in the build context).
+.. note::
+
+   The version is computed from the git tags by ``setuptools_scm``, so build from a git
+   checkout (the ``.git`` directory must be in the build context).
 
 The Dockerfile accepts these build arguments:
 
@@ -111,7 +181,7 @@ The Dockerfile accepts these build arguments:
      - Default
      - Description
    * - ``BASE_IMAGE``
-     - ``python:3.13-slim-bookworm``
+     - ``python:3.14-slim-trixie``
      - Base image; must provide Python 3.12 or newer
    * - ``TORCH``
      - ``1``
