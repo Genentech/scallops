@@ -7,75 +7,57 @@ library's data model to running a complete end-to-end Optical Pooled Screen (OPS
 All notebooks can be run locally with a working SCALLOPS installation (see :doc:`install`).
 Example data paths in the notebooks may need to be updated to reflect your local setup.
 
-----
+.. grid:: 1 2 2 3
+   :gutter: 3
 
-OPS Analysis
--------------
+   .. grid-item-card:: OPS Analysis
+      :link: notebooks/ops
+      :link-type: doc
+      :img-top: _static/thumbnails/ops.jpg
 
-A focused walkthrough of the Optical Pooled Screening analysis steps: ISS image registration,
-nuclei and cell segmentation, spot detection and base calling, barcode assignment to cells, and
-phenotypic feature extraction. Includes visualization and quality-control metrics throughout.
-Useful as a reference for individual OPS analysis steps.
+      A focused walkthrough of the OPS analysis steps: ISS image registration, nuclei and cell
+      segmentation, spot detection and base calling, barcode assignment to cells, and phenotypic
+      feature extraction, with visualization and quality-control metrics throughout.
 
-`Open notebook <notebooks/ops.ipynb>`_
+   .. grid-item-card:: Plotting
+      :link: notebooks/plotting
+      :link-type: doc
+      :img-top: _static/thumbnails/plotting.jpg
 
-----
+      SCALLOPS' built-in visualization tools: composite images, cross-talk analysis, distribution
+      plots, heatmaps, histograms, and image display utilities, plus Napari-based interactive
+      exploration of OPS data.
 
-Plotting
----------
+   .. grid-item-card:: Data Structures
+      :link: notebooks/data_structures
+      :link-type: doc
+      :img-top: _static/thumbnails/data_structures.jpg
 
-A showcase of SCALLOPS' built-in visualization tools. Covers composite image plotting,
-cross-talk analysis, distribution plots, heatmaps, histograms, and image display utilities.
-Also demonstrates Napari-based interactive exploration for OPS data. Useful as a quick
-reference when building figures or inspecting results.
+      An introduction to SCALLOPS' core data model: reading images and full experiments,
+      concatenating image collections, applying functions across an experiment, and saving and
+      reloading data as Zarr.
 
-`Open notebook <notebooks/plotting.ipynb>`_
+   .. grid-item-card:: End-to-End Tutorial
+      :link: notebooks/End-to-End
+      :link-type: doc
+      :img-top: _static/thumbnails/end_to_end.jpg
 
-----
+      The full pipeline on the PERISCOPE dataset, from illumination correction and stitching
+      through registration, segmentation, base calling, feature extraction, and merging.
 
-Data Structures
-----------------
+   .. grid-item-card:: Barrel Distortion Estimation
+      :link: notebooks/barrel_distortion_estimation
+      :link-type: doc
+      :img-top: _static/thumbnails/barrel_distortion.jpg
 
-An introduction to SCALLOPS' core data model. Demonstrates how to read individual images and
-full experiments, concatenate image collections across dimensions, apply functions across an
-experiment, and save and reload data using the Zarr format. Useful for understanding how
-SCALLOPS represents and manipulates imaging data.
-
-`Open notebook <notebooks/data_structures.ipynb>`_
-
-----
-
-
-End-to-End Tutorial
---------------------
-
-A production-grade walkthrough of the full SCALLOPS pipeline using the PERISCOPE dataset.
-Covers every major stage in sequence: illumination correction, image stitching, ISS
-registration, cellular segmentation, spot detection, base calling, feature extraction, and
-final data merging. This is the recommended starting point for understanding how all
-components fit together in a real experiment. Downstream analyses, quality control, and
-visualization are explored in more depth in the `OPS Analysis`_ and `Plotting`_ notebooks.
-
-`Open notebook <notebooks/End-to-End.ipynb>`_
-
-
-----
-
-Barrel Distortion Estimation
-------------------------------
-
-A tutorial on identifying and correcting optical barrel distortion in microscopy images.
-Explains the mathematical model behind barrel distortion and walks through the interactive
-workflow in Napari for estimating and applying the correction coefficient. Relevant for
-users working with wide-field objectives or lenses that introduce radial distortion.
-
-`Open notebook <notebooks/barrel_distortion_estimation.ipynb>`_
+      Identifying and correcting optical barrel distortion in microscopy images: the model behind
+      it and the interactive Napari workflow for estimating and applying the correction coefficient.
 
 .. toctree::
    :hidden:
 
-   notebooks/End-to-End
    notebooks/ops
    notebooks/plotting
    notebooks/data_structures
+   notebooks/End-to-End
    notebooks/barrel_distortion_estimation

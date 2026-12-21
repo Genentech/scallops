@@ -29,8 +29,11 @@ FAQ
         wget https://github.com/stardist/stardist-models/releases/download/v0.1/python_2D_versatile_fluo.zip
         aws s3 cp python_2D_versatile_fluo.zip s3://my-bucket/model/2D_versatile_fluo.zip
 
-    SCALLOPS looks for the StarDist model as ``2D_versatile_fluo.zip``, which is why the ``aws s3 cp``
-    command above gives the file that name.
+    .. note::
+
+       SCALLOPS looks for the StarDist model as ``2D_versatile_fluo.zip``, which is why the
+       ``aws s3 cp`` command above gives the file that name.
+
     In your OPS workflow input JSON, set ``model_dir`` to ``s3://my-bucket/model/``.
 
     For Cellpose 4, store the model file under its ``pretrained_model`` name (for example

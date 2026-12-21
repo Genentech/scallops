@@ -109,6 +109,7 @@ doc = [
     "ipython",
     "nbsphinx",
     "sphinx-copybutton",
+    "sphinx-design",
     "sphinx",
     "sphinx_argparse",
     "furo",

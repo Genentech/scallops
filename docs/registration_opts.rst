@@ -25,7 +25,9 @@ Available Options
 These parameters use mutual information as the image similarity measure; advanced mean squares and advanced normalized correlation versions of these options are available with
 the suffixes ``ams`` and ``anc`` respectively. For example, ``rigid-anc``.
 
-Note that parameters can be composed in any manner. For example ``rigid affine nl-100``.
+.. tip::
+
+   Parameters can be composed in any manner. For example ``rigid affine nl-100``.
 
 To use custom registration parameters, pass JSON or elastix text parameter files to ``--itk-parameters``.
 
