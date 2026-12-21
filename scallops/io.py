@@ -1941,9 +1941,9 @@ def _set_up_experiment(
     subset_func = _create_subset_function(subset, flags=flags)
     if group_by is None:
         group_by = ()
-    image_paths = image_path
-    if not isinstance(image_paths, (list, tuple)):
-        image_paths = [image_paths]
+    image_paths: Sequence[str | Path | zarr.Group] = (
+        image_path if isinstance(image_path, (list, tuple)) else [image_path]
+    )
 
     assert isinstance(group_by, (list, tuple)), "group_by must be a list or tuple"
     files_pattern_specified = files_pattern is not None and files_pattern != ""
@@ -1974,18 +1974,22 @@ def _set_up_experiment(
     maxdepth = None
     unique_csv_columns = None
     non_csv_input = False
-    for image_path in image_paths:
-        if isinstance(image_path, Path):
-            # IF URI DO NOT PROVIDE AS PATH
-            image_path = str(image_path.resolve())
+    for input_path in image_paths:
         root = None
-        if not isinstance(image_path, zarr.Group):
+        path_str: str = ""
+        if isinstance(input_path, zarr.Group):
+            root = input_path
+        else:
+            # IF URI DO NOT PROVIDE AS PATH
+            path_str = (
+                str(input_path.resolve())
+                if isinstance(input_path, Path)
+                else input_path
+            )
             try:
-                root = zarr.open(image_path, mode="r")
+                root = zarr.open(path_str, mode="r")
             except:  # noqa: E722
                 pass
-        else:
-            root = image_path
         if root is not None:
             non_csv_input = True
             if "0" not in root:  # format: "path.zarr/images/"
@@ -2015,14 +2019,12 @@ def _set_up_experiment(
                     image_key = "-".join(group)
                     if subset_func(image_key):
                         group_to_matches[group].append((x, d))
-        elif image_path.lower().endswith(".csv") or image_path.lower().endswith(
-            ".parquet"
-        ):
-            if image_path.lower().endswith(".csv"):
+        elif path_str.lower().endswith(".csv") or path_str.lower().endswith(".parquet"):
+            if path_str.lower().endswith(".csv"):
                 # read columns as str to preserve values such as "001"
-                df = pd.read_csv(image_path, dtype=str)
+                df = pd.read_csv(path_str, dtype=str)
             else:
-                df = pd.read_parquet(image_path)
+                df = pd.read_parquet(path_str)
                 for column in df.columns:
                     if not pd.api.types.is_string_dtype(df[column]):
                         df[column] = df[column].astype("string")
@@ -2033,9 +2035,9 @@ def _set_up_experiment(
             elif unique_csv_columns != set(df.columns.to_list()):
                 raise ValueError("Inputs contain different columns")
 
-            assert "image" in df.columns, f"'image' column not found in {image_path}."
+            assert "image" in df.columns, f"'image' column not found in {path_str}."
             for g in group_by:
-                assert g in df.columns, f"'{g}' column not found in {image_path}."
+                assert g in df.columns, f"'{g}' column not found in {path_str}."
             no_missing_values_columns = [
                 c
                 for c in dict.fromkeys(["image", *group_by, "t", "c", "z"])
@@ -2045,7 +2047,7 @@ def _set_up_experiment(
             if missing.any():
                 raise ValueError(
                     f"Missing values in column(s) "
-                    f"{', '.join(missing.index[missing])} in {image_path}."
+                    f"{', '.join(missing.index[missing])} in {path_str}."
                 )
             df = df.fillna("")
             for d in df.to_dict(orient="records"):
@@ -2057,22 +2059,22 @@ def _set_up_experiment(
                     group_to_matches[group].append((image, d))
         else:
             non_csv_input = True
-            fs, _ = fsspec.core.url_to_fs(image_path)
-            if image_path in [".", "./"] and _get_fs_protocol(fs) == "file":
-                image_path = fs.info(image_path)["name"].rstrip(".")
+            fs, _ = fsspec.core.url_to_fs(path_str)
+            if path_str in [".", "./"] and _get_fs_protocol(fs) == "file":
+                path_str = fs.info(path_str)["name"].rstrip(".")
             image_prefix = None
-            if fs.isdir(image_path):
-                image_path = image_path.rstrip(fs.sep)
+            if fs.isdir(path_str):
+                path_str = path_str.rstrip(fs.sep)
                 if maxdepth is None:
                     maxdepth = 0
                     for pattern_part in file_regex.pattern.split("/"):
                         if not pattern_part.endswith("\\"):
                             maxdepth += 1
                     maxdepth = max(1, maxdepth)
-                image_path = fs.info(image_path)["name"]  # convert to absolute path
+                path_str = fs.info(path_str)["name"]  # convert to absolute path
                 all_paths = sorted(
                     fs.find(
-                        f"{image_path}{fs.sep}",
+                        f"{path_str}{fs.sep}",
                         maxdepth=maxdepth,
                         refresh=True,
                         withdirs=True,
@@ -2083,24 +2085,24 @@ def _set_up_experiment(
                     # try with no maxdepth
                     all_paths = sorted(
                         fs.find(
-                            f"{image_path}{fs.sep}",
+                            f"{path_str}{fs.sep}",
                             maxdepth=None,
                             refresh=True,
                             withdirs=True,
                         )
                     )
                     paths = [p for p in all_paths if p.lower().endswith(extension)]
-                assert len(paths) > 0, f"No files found in {image_path}"
-                image_prefix = f"{image_path}{fs.sep}"
+                assert len(paths) > 0, f"No files found in {path_str}"
+                image_prefix = f"{path_str}{fs.sep}"
             else:
-                paths = [image_path]
+                paths = [path_str]
             if _get_fs_protocol(fs) != "file":
                 paths = [f"{_get_fs_protocol(fs)}://{x}" for x in paths]
 
             for x in paths:
                 x_stripped = x
                 if image_prefix is not None:
-                    # strip prefix so that pattern matches from beginning of {image_path} only
+                    # strip prefix so that pattern matches from beginning of {path_str} only
                     index = x.find(image_prefix)
                     if index != -1:
                         x_stripped = x[index + len(image_prefix) :]
