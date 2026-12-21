@@ -2075,7 +2075,7 @@ def _em_run(
             break
         prev = ll if beta == 1.0 else -np.inf
         if fixed_pi is None:
-            pi = sum(r["w"] for r in res) / n + 1e-6
+            pi: NDArray = sum(r["w"] for r in res) / n + 1e-6
             model["pi"] = pi / pi.sum(axis=1, keepdims=True)
         else:
             model["pi"] = fixed_pi
@@ -2083,9 +2083,9 @@ def _em_run(
             # ECM for a t mixture with an outlier component: the base's inlier
             # responsibility w * inlier weights everything; the t weight tau enters
             # the mean and the covariance's sum but not its count
-            tot = sum(r["tot"] for r in res) + 1e-12
+            tot: NDArray = sum(r["tot"] for r in res) + 1e-12
             mu = sum(r["sx"] for r in res) / tot[:, np.newaxis]
-            n_b = sum(r["n_b"] for r in res) + 1e-12
+            n_b: NDArray = sum(r["n_b"] for r in res) + 1e-12
             mu32 = mu.astype(val.dtype)
 
             def cov_step(s: slice) -> NDArray:
@@ -3134,7 +3134,8 @@ def _fit_base_mixture_phasing(args: dict) -> dict:
         args["spots"], args["fit_peak_quantile"], args["n_reads"], args["seed"]
     )
     cycles = args["spots"].t.values
-    model = fit_base_mixture(**{**args, "phasing": None})
+    unphased: dict[str, Any] = {**args, "phasing": None}
+    model = fit_base_mixture(**unphased)
     total = np.zeros(2)
     rounds: list[dict] = []
     prev: tuple[dict, NDArray, int] | None = None  # model, total, confident reads
