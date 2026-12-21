@@ -2517,7 +2517,7 @@ def test_select_fit_peak_quantile_failed_candidate(monkeypatch, caplog):
         return model
 
     monkeypatch.setattr(scallops.reads, "fit_base_mixture", failing_fit)
-    with caplog.at_level("INFO", logger="scallops"):
+    with caplog.at_level("DEBUG", logger="scallops"):
         q, scores = _select_fit_peak_quantile(spots, whitelist, {}, {"seed": 0})
     assert "fit failed" in caplog.text
     assert scores == {0.99: 100.0, 0.5: 200.0} and q == 0.5
@@ -2692,7 +2692,7 @@ def test_fit_max_base_fraction_scales_with_cycles(caplog, n_t, dropped):
         },
     )
     spots = xr.concat([spots, low], dim="read")
-    with caplog.at_level("INFO", logger="scallops"):
+    with caplog.at_level("DEBUG", logger="scallops"):
         fit_base_mixture(spots, dark_bases=["G"], n_restarts=2, n_iter=20)
     assert ("Dropping" in caplog.text) == dropped
     assert "too few would be left" not in caplog.text
@@ -3305,8 +3305,8 @@ def test_check_likelihood_options(decoder, n_mismatches, error):
 
 
 def test_em_posterior_signal_parallel_matches_serial(monkeypatch):
-    """Per-read posteriors and levels computed on blocks of reads in parallel are
-    identical to a single pass, as is decode_mixture's calling."""
+    """Per-read posteriors and levels computed on blocks of reads in parallel match
+    a single pass, as is decode_mixture's calling."""
     import scallops.reads as reads
 
     E, labels = np.eye(4, dtype=int), list("GTAC")
@@ -3316,8 +3316,10 @@ def test_em_posterior_signal_parallel_matches_serial(monkeypatch):
     serial = reads._em_posterior_signal(x, model, model["n_rescale"], n_threads=1)
     monkeypatch.setattr(reads, "_EM_BLOCK_READS", 200)
     parallel = reads._em_posterior_signal(x, model, model["n_rescale"], n_threads=4)
+    # BLAS may pick a different kernel for the shorter last block, so results can
+    # differ at float32 rounding
     for a, b in zip(serial, parallel):
-        np.testing.assert_array_equal(a, b)
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
     one = decode_mixture(spots, model=model, n_threads=1)
     four = decode_mixture(spots, model=model, n_threads=4)
     pd.testing.assert_frame_equal(one, four)
