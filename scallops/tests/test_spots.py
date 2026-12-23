@@ -715,23 +715,39 @@ def test_thresholds_from_decoys_dispersion_clumped(seed):
 
 
 def test_decoy_dispersion():
-    """Pearson dispersion per threshold, computed from the matches above it."""
+    """Dispersion over random groups of decoys: 1 under the chance model and with
+    too few matches, above 1 when matches clump on a decoy, and stable when expected
+    counts are tiny and uneven (one match to an unlikely decoy must not inflate it)."""
     from scallops.spots import _decoy_dispersion
 
     rng = np.random.default_rng(0)
-    weight = rng.uniform(0.5, 2, 50)
-    decoy = rng.integers(0, 50, 400)
-    peak = rng.random(400)
-    thresholds = np.array([-np.inf, 0.3, 0.9, 2.0])
-    actual = _decoy_dispersion(peak, decoy, weight, thresholds)
-    for t, value in zip(thresholds, actual):
-        counts = np.bincount(decoy[peak > t], minlength=50)
-        if counts.sum() == 0:
-            assert value == 1
-            continue
-        mu = counts.sum() * weight / weight.sum()
-        expected = max(((counts - mu) ** 2 / mu).sum() / 49, 1)
-        assert value == pytest.approx(expected)
+    n_decoys = 2000
+    weight = rng.uniform(0.5, 2, n_decoys)
+    thresholds = np.array([-np.inf, 0.5, 2.0])
+    # chance model: decoys drawn in proportion to their weight
+    decoy = rng.choice(n_decoys, 3000, p=weight / weight.sum())
+    peak = rng.random(3000)
+    chance = _decoy_dispersion(peak, decoy, weight, thresholds)
+    assert chance[0] == pytest.approx(1, abs=0.15)
+    assert chance[-1] == 1  # no matches above 2.0
+    # clumped: one decoy collects 300 extra matches
+    clumped = _decoy_dispersion(
+        np.r_[peak, rng.random(300)], np.r_[decoy, np.full(300, 7)], weight, thresholds
+    )
+    assert clumped[0] > 5
+    # sparse, uneven: 27 matches over many decoys with weights spanning 1e-4..1, one
+    # unlikely decoy matched twice (the per-decoy statistic gave tens of thousands)
+    w = np.r_[np.full(10, 1e-4), rng.uniform(0.1, 1, 100_000)]
+    d = np.r_[[0, 0], rng.integers(10, len(w), 25)]
+    sparse = _decoy_dispersion(rng.random(27), d, w, np.array([-np.inf]))
+    assert sparse[0] < 5
+    # fewer than two groups' worth of matches: 1
+    assert (
+        _decoy_dispersion(
+            np.array([0.5] * 9), np.arange(9), weight, np.array([-np.inf])
+        )[0]
+        == 1
+    )
 
 
 @pytest.mark.basecalls

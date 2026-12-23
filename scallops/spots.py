@@ -31,7 +31,7 @@ from numpy.typing import NDArray
 from scipy import ndimage as ndi
 from scipy.spatial import KDTree
 from scipy.special import logsumexp
-from scipy.stats import nbinom, poisson
+from scipy.stats import chi2, nbinom, poisson
 from sklearn.isotonic import IsotonicRegression
 
 from scallops.envir import SCALLOPS_IMAGE_SCALE
@@ -971,12 +971,21 @@ def _empty_decoy_thresholds(q: NDArray) -> pd.DataFrame:
     )
 
 
+# expected decoy matches per group when estimating their dispersion
+_DISPERSION_MIN_EXPECTED = 5
+# significance of the overdispersion needed to widen the bound; small, since about
+# 200 thresholds are tested and real clumping is far beyond it
+_DISPERSION_ALPHA = 0.001
+
+
 def _decoy_dispersion(
     peak: NDArray, decoy: NDArray, weight: NDArray, thresholds: NDArray
 ) -> NDArray:
     """Dispersion of the decoy matches among the reads with ``peak > threshold``, for
-    each threshold: Pearson's statistic over the decoys divided by its degrees of
-    freedom, at least 1.
+    each threshold: Pearson's statistic over random groups of decoys (expecting about
+    :data:`_DISPERSION_MIN_EXPECTED` matches each) divided by its degrees of freedom,
+    or 1 unless the statistic exceeds its chi-square quantile at
+    :data:`_DISPERSION_ALPHA`.
 
     Under the chance model, each decoy's count is Poisson with mean proportional to
     its weight, and the dispersion is about 1. Junk whose false matches clump on a
@@ -994,25 +1003,38 @@ def _decoy_dispersion(
     dispersion = np.ones(len(thresholds))
     if len(peak) == 0 or n_decoys < 2:
         return dispersion
-    # sum over decoys of count^2 / weight, accumulated from the highest peak down: the
-    # k-th match of a decoy (0-based, by descending peak) adds (2k + 1) / weight
-    by_decoy = np.lexsort((-peak, decoy))
-    sorted_decoy = decoy[by_decoy]
-    first = np.r_[0, np.flatnonzero(np.diff(sorted_decoy)) + 1]
-    run_start = np.repeat(first, np.diff(np.r_[first, len(sorted_decoy)]))
-    rank = np.empty(len(peak))
-    rank[by_decoy] = np.arange(len(peak)) - run_start
-    increment = (2 * rank + 1) / weight[decoy]
+    # Pearson's statistic over single decoys is unstable when their expected counts are
+    # tiny and uneven (a large library, few junk reads, or base frequencies that make
+    # some decoys far less likely than others): one match to an unlikely decoy adds
+    # 1 / mu, which can dwarf the rest. So the decoys are pooled into random groups
+    # expecting about _DISPERSION_MIN_EXPECTED matches each, as many as the matches
+    # allow; a decoy collecting many reads still inflates its group. With too few
+    # matches for two groups, the dispersion is left at 1.
+    group_key = np.random.default_rng(0).permutation(n_decoys)
     by_peak = np.argsort(peak, kind="stable")
     peak_sorted = peak[by_peak]
-    cum_increment = np.r_[0, np.cumsum(increment[by_peak])]
+    decoy_sorted = decoy[by_peak]
     n_under = np.searchsorted(peak_sorted, thresholds, side="right")
-    n_matches = len(peak) - n_under
-    sum_sq = cum_increment[-1] - cum_increment[n_under]
-    above = n_matches > 0
-    # Pearson: sum (c - mu)^2 / mu = sum c^2 / mu - D, with mu = D * weight / sum(weight)
-    pearson = weight.sum() / n_matches[above] * sum_sq[above] - n_matches[above]
-    dispersion[above] = np.maximum(pearson / (n_decoys - 1), 1)
+    total_weight = weight.sum()
+    groups: dict[int, tuple[NDArray, NDArray]] = {}
+    for i, start in enumerate(n_under):
+        n_matches = len(peak) - start
+        n_groups = min(n_decoys, int(n_matches // _DISPERSION_MIN_EXPECTED))
+        if n_groups < 2:
+            continue
+        if n_groups not in groups:
+            g = group_key % n_groups
+            groups[n_groups] = (g, np.bincount(g, weights=weight, minlength=n_groups))
+        group, group_weight = groups[n_groups]
+        counts = np.bincount(group[decoy_sorted[start:]], minlength=n_groups)
+        mu = n_matches * group_weight / total_weight
+        ok = mu > 0
+        df = ok.sum() - 1
+        pearson = (((counts - mu) ** 2)[ok] / mu[ok]).sum()
+        # with few groups the ratio wobbles around 1 by chance; widen the bound only
+        # for overdispersion the counts show clearly
+        if df > 0 and pearson > chi2.isf(_DISPERSION_ALPHA, df):
+            dispersion[i] = pearson / df
     return dispersion
 
 
@@ -1027,6 +1049,7 @@ def thresholds_from_decoys(
     column: str = "peak",
     filter_column: str | None = None,
     filter_quantiles: Sequence[float] = tuple(np.linspace(0.1, 0.9, 9)),
+    filter_thresholds: Sequence[float] | None = None,
 ) -> pd.DataFrame:
     """Estimate, for candidate peak thresholds, the share of library matches that are
     false (chance matches), measured with decoy barcodes. Choose a threshold from the
@@ -1106,10 +1129,15 @@ def thresholds_from_decoys(
         :func:`~scallops.reads.decode_mixture`, whose quality scores separate false
         matches better than peak among reads with signal, though they cannot remove
         spots without signal, which it calls as the dark base with high quality.
-        The score must not depend on the library, or library and decoy matches are
-        not comparable: quality scores from ``decode_mixture`` given ``barcodes`` do
-        by default (its whitelist refit), so pass ``use_whitelist=False`` to
-        threshold them. All mentions of peak below refer to this column.
+        The score must not favor reads that match the library, or library and decoy
+        matches are not comparable. Quality scores from ``decode_mixture`` given
+        ``barcodes`` are fine with its default whitelist refit: they are computed
+        per base, without knowing which barcode a read matches, and the refit only
+        shapes the base states shared by all reads. On lmna_t24_r1, refitting on a
+        random half of the library gave reads matching the held-out half the same
+        ``Q_mean`` at every peak as reads matching the refit half (within 0.3), and
+        the same threshold as refitting on all of it. All mentions of peak below
+        refer to this column.
     :param filter_column: A second score to threshold, for a grid of thresholds on
         both. For each cut on it (all reads, then its `filter_quantiles`), the reads
         with a score above the cut get their own thresholds on `column`, as if they
@@ -1125,6 +1153,9 @@ def thresholds_from_decoys(
         it less so.
     :param filter_quantiles: Quantiles of `filter_column` used as cuts, after the
         cut that keeps all reads.
+    :param filter_thresholds: Fixed cuts on `filter_column` to use instead of
+        `filter_quantiles` (``filter_quantile`` is then NaN), after the cut that keeps
+        all reads; e.g. ``Q_mean`` cuts, whose scale is comparable across datasets.
     :return: One row per threshold, sorted by threshold: first ``-inf``, which keeps
         all reads (``quantile`` NaN), then the peak quantiles 0 to 0.99 in steps of
         0.005. Columns:
@@ -1171,11 +1202,8 @@ def thresholds_from_decoys(
             selected = select_threshold_from_decoys(thresholds)
             threshold = None if selected is None else selected["threshold"]
 
-            # decode_mixture: a grid of peak cuts and Q_min thresholds; without the
-            # whitelist refit, so that Q_min does not depend on the library
-            reads = decode_mixture(
-                spots, barcodes=barcodes, dark_bases=["G"], use_whitelist=False
-            )
+            # decode_mixture: a grid of peak cuts and Q_min thresholds
+            reads = decode_mixture(spots, barcodes=barcodes, dark_bases=["G"])
             grid = thresholds_from_decoys(
                 reads.query("label > 0"),
                 barcodes["barcode"],
@@ -1329,10 +1357,18 @@ def thresholds_from_decoys(
         return _thresholds_from_matches(matches, q, setup, confidence, warn=True)
     # the first cut keeps all reads
     values = matches["filter"].to_numpy()
+    if filter_thresholds is not None:
+        fixed = np.asarray(filter_thresholds, dtype=float)
+        cut_q = np.full(len(fixed), np.nan)
     cut_quantiles = np.concatenate([[np.nan], cut_q])
     if len(values) == 0:
         return empty()
-    cuts = np.concatenate([[-np.inf], np.quantile(values, cut_q)])
+    cuts = np.concatenate(
+        [
+            [-np.inf],
+            fixed if filter_thresholds is not None else np.quantile(values, cut_q),
+        ]
+    )
     blocks = []
     for i, (cut, cut_quantile) in enumerate(zip(cuts, cut_quantiles)):
         kept = matches[values > cut]
@@ -2590,9 +2626,15 @@ def normalize_base_intensities(
         pmax = 100
 
     assert image.ndim == 4
-    mi, ma = get_namespace(image).percentile(
+    limits = get_namespace(image).percentile(
         image, [pmin, pmax], axis=[2, 3], keepdims=True
     )
+    if isinstance(limits, da.Array):
+        # Compute the limits now. Left lazy, every normalized chunk would depend on
+        # the percentile of its whole (t, c) plane, so the scheduler would hold all of
+        # a plane's input chunks in memory (or read them twice) until it finished.
+        limits = limits.compute()
+    mi, ma = limits
     return _normalize_mi_ma(
         x=image,
         mi=mi,

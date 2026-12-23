@@ -632,6 +632,67 @@ def test_reads_nuclei_labels(tmp_path):
     if "false_match_rate_kept" in meta:
         assert 0 <= meta["false_match_rate_kept"] <= 1
 
+    # the peak and decoy margin cutoffs chosen together on held-out decoys.  The
+    # reads here are 2 bases (spot detection's --cycles 1 4 are 0-based indices, so
+    # library bases 2 and 5), and the library uses all 16
+    # pairs, leaving no room for decoys; so drop the barcodes with 4 of the pairs
+    # from the library and hold those 4 out as the estimation decoys.
+    held_out = ["AT", "CT", "TA", "TC"]
+    barcodes = pd.read_csv(data_path.joinpath("experimentC", "barcodes.csv"))
+    pairs = barcodes["barcode"].str[1] + barcodes["barcode"].str[4]
+    margin_library = str(tmp_path / "margin-library.csv")
+    barcodes[~pairs.isin(held_out)].to_csv(margin_library, index=False)
+    estimation_decoys = str(tmp_path / "estimation-decoys.csv")
+    pd.DataFrame({"barcode": held_out}).to_csv(estimation_decoys, index=False)
+    reads_margin = str(tmp_path / "reads-margin")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            margin_library,
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_margin,
+            "--decoder",
+            "mixture",
+            "--mismatches",
+            "1",
+            "--mismatch-method",
+            "likelihood",
+            "--likelihood-estimation-decoys",
+            estimation_decoys,
+            "--min-decoy-margin",
+            "auto",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    part = sorted(
+        glob.glob(os.path.join(reads_margin, "reads", "**", "*.parquet"))
+        + glob.glob(os.path.join(reads_margin, "reads", "*.parquet"))
+    )
+    part = [f for f in part if os.path.isfile(f)]
+    meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+    assert meta["threshold_peaks_method"] == "decoy_margin"
+    assert meta["library_estimation_decoys"] == estimation_decoys
+    assert meta["max_false_match_rate"] == 0.01
+    assert "min_decoy_margin" in meta
+    grids = glob.glob(
+        os.path.join(reads_margin, "spots", "*-peak-margin-labels.parquet")
+    )
+    assert len(grids) == 1
+    grid = pd.read_parquet(grids[0])
+    assert grid["selected"].sum() <= 1
+    reads_margin_df = pd.read_parquet(part[0])
+    assert "library_decoy_margin" in reads_margin_df.columns
+
     # drop the C channel and call C as the base that fires no channel
     spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
     channel_index = spot_detection_args.index("--channel")

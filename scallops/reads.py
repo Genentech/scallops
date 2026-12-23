@@ -1810,17 +1810,20 @@ def _fixed_base_prior(
 ) -> NDArray | None:
     """The ``(t, base)`` base prior to hold fixed in fitting, or ``None`` to learn it.
 
-    ``"library"`` gives each cycle's base composition among the ``library`` barcodes
-    as long as the number of cycles.  Frequencies (from the library or an array)
-    are floored at :data:`_BASE_PRIOR_FLOOR` and renormalized, so a base that is
-    rare or absent in the library at a cycle can still be called there.
+    ``"uniform"`` gives every base the same frequency at every cycle.  ``"library"``
+    gives each cycle's base composition among the ``library`` barcodes as long as the
+    number of cycles.  Frequencies (from the library or an array) are floored at
+    :data:`_BASE_PRIOR_FLOOR` and renormalized, so a base that is rare or absent in
+    the library at a cycle can still be called there.
     """
     if isinstance(base_prior, str):
         if base_prior == "learned":
             return None
+        if base_prior == "uniform":
+            return np.full((n_cycles, len(labels)), 1.0 / len(labels))
         if base_prior != "library":
             raise ValueError(
-                "base_prior must be 'learned', 'library' or an array, got "
+                "base_prior must be 'learned', 'library', 'uniform' or an array, got "
                 f"{base_prior!r}"
             )
         if library is None:
@@ -2471,7 +2474,7 @@ def fit_base_mixture(
     cycle_states: bool = False,
     xtalk_tol: float | None = 0.15,
     phasing: tuple[float, float] | Literal["auto"] | None = None,
-    base_prior: Literal["learned", "library"] | NDArray = "learned",
+    base_prior: Literal["learned", "library", "uniform"] | NDArray = "learned",
     library: Sequence[str] | None = None,
     seed: int = 0,
     n_threads: int | None = None,
@@ -2658,13 +2661,14 @@ def fit_base_mixture(
         0.5.  A model that corrects carryover can only call spots with the cycles it
         was fit on.  Fitting with ``"auto"`` takes about three times as long.
     :param base_prior: Per-cycle base frequencies ``pi`` used in fitting and calling:
-        ``"learned"`` (default) to estimate them by EM, ``"library"`` to hold them at
-        each cycle's base composition among the ``library`` barcodes, or an array of
-        shape ``(n_cycles, n_bases)`` (bases in ``base_labels`` order) to hold them at.
-        Fixed frequencies are normalized per cycle, floored at 1 % and renormalized, so
-        a base absent from the library at a cycle can still be called.  A fixed prior
-        keeps a fit from learning a collapse (see **Base prior** in
-        :func:`decode_mixture`).
+        ``"learned"`` (default) to estimate them by EM, ``"uniform"`` to hold every
+        base at the same frequency, ``"library"`` to hold them at each cycle's base
+        composition among the ``library`` barcodes, or an array of shape
+        ``(n_cycles, n_bases)`` (bases in ``base_labels`` order) to hold them at.
+        Library and array frequencies are normalized per cycle, floored at 1 % and
+        renormalized, so a base absent from the library at a cycle can still be
+        called.  A fixed prior keeps a fit from learning a collapse or drifting toward
+        the most common base (see **Base prior** in :func:`decode_mixture`).
     :param library: Barcodes for ``base_prior="library"``; only those as long as the
         number of cycles are used.  Defaults to ``whitelist``.
     :param seed: Random seed for read sampling and jitter.
@@ -2678,7 +2682,8 @@ def fit_base_mixture(
         ``tied=False``, ``tied``, with ``cycle_states`` each cycle's states
         ``cycle_states`` (a list of per-cycle ``mu``, ``sd``, ``cov`` and
         ``outlier``), per-cycle base frequencies ``pi`` ``(t, base)`` and how they
-        were set, ``base_prior`` (``"learned"``, ``"library"`` or ``"fixed"``), the
+        were set, ``base_prior`` (``"learned"``, ``"uniform"``, ``"library"`` or
+        ``"fixed"``), the
         crosstalk correction matrix ``xtalk`` applied to the spots (``None`` if not
         corrected), the corrected carryover ``phasing`` (``(p, q)`` or ``None``) and
         its matrix ``unmix`` (:math:`M^{-1}`), the ``cycles`` it was fit on
@@ -3244,19 +3249,24 @@ def _decode_mixture_chunk(
     df["Q_min"] = Q.min(axis=1)
     if library is not None:
         raw = df["barcode"].to_numpy(dtype=object)
-        barcode, mism, cost, margin = _library_decode(
+        with_decoys = "is_decoy" in library["lib"]
+        out = _library_decode(
             post,
             raw.astype(str),
             library["lib"],
             library["max_cost"],
             library["min_margin"],
+            return_decoy_margin=with_decoys,
         )
+        barcode, mism, cost, margin = out[:4]
         changed = mism > 0
         df["barcode"] = barcode
         df["barcode_uncorrected"] = np.where(changed, raw, np.nan).astype(object)
         df["mismatches"] = np.where(changed, mism, np.nan)
         df["library_cost"] = cost
         df["library_margin"] = margin
+        if with_decoys:
+            df["library_decoy_margin"] = out[4]
     if whitelist is not None:
         df["barcode_match"] = df["barcode"].isin(whitelist)
     return df
@@ -3409,17 +3419,28 @@ def _library_index(
 
 
 def _library_decode(
-    post: NDArray, calls: NDArray, lib: dict, max_cost: float, min_margin: float
-) -> tuple[NDArray, NDArray, NDArray, NDArray]:
+    post: NDArray,
+    calls: NDArray,
+    lib: dict,
+    max_cost: float,
+    min_margin: float,
+    return_decoy_margin: bool = False,
+) -> tuple[NDArray, ...]:
     """Calls decoded against a barcode set by likelihood (see ``library_mismatches``
     in :func:`decode_mixture`).
 
     :param post: ``(read, t, base)`` posteriors.
     :param calls: ``(read,)`` called barcodes.
+    :param return_decoy_margin: Also return each read's target-decoy margin: the
+        log likelihood of its best library candidate minus that of its best decoy
+        candidate (``lib["is_decoy"]`` marks the decoys), over all candidates within
+        the distance whether or not the call is changed.  ``inf`` without a decoy
+        candidate, ``-inf`` without a library one, NaN without either.
     :return: ``(barcode, n_mismatches, cost, margin)``: each read's best candidate
         if accepted, else its call; the mismatches to it (0 if unchanged); the
         log-likelihood cost of the best candidate below the call; and its margin over
-        the next candidate (``inf`` without one).
+        the next candidate (``inf`` without one); and, with
+        ``return_decoy_margin``, the target-decoy margin.
     """
     n, T = post.shape[:2]
     lp = np.log(np.clip(post, 1e-30, None))
@@ -3447,6 +3468,14 @@ def _library_decode(
         r = np.repeat(np.arange(n), n_c)
         c = np.concatenate([cands[i] for i in inv]) if n else np.zeros(0, np.int64)
     ll = lp[r[:, None], np.arange(T)[None, :], lib["idx"][c]].sum(axis=-1)
+    if return_decoy_margin:
+        is_decoy = lib["is_decoy"][c]
+        best_target_ll = np.full(n, -np.inf)
+        best_decoy_ll = np.full(n, -np.inf)
+        np.maximum.at(best_target_ll, r[~is_decoy], ll[~is_decoy])
+        np.maximum.at(best_decoy_ll, r[is_decoy], ll[is_decoy])
+        with np.errstate(invalid="ignore"):
+            decoy_margin = best_target_ll - best_decoy_ll  # -inf - -inf is NaN
     best_ll = np.full(n, -np.inf)
     second_ll = np.full(n, -np.inf)
     best = np.full(n, -1, dtype=np.int64)
@@ -3480,6 +3509,8 @@ def _library_decode(
         mism[changed] = [
             sum(a != b for a, b in zip(best_norm[i], calls[i])) for i in changed
         ]
+    if return_decoy_margin:
+        return barcode, mism, cost, margin, decoy_margin
     return barcode, mism, cost, margin
 
 
@@ -4006,6 +4037,7 @@ def decode_mixture(
     library_max_cost: float = 6.0,
     library_min_margin: float = 2.0,
     library_decoys: Sequence[str] | None = None,
+    library_estimation_decoys: Sequence[str] | None = None,
     fit_info: dict | None = None,
     **fit_kwargs,
 ) -> pd.DataFrame | dd.DataFrame:
@@ -4113,6 +4145,14 @@ def decode_mixture(
     and then learning it does not); with ``fit_peak_quantile="auto"``, which
     already avoids collapsed fits, it changes little.  It is not the default
     because it assumes every barcode is about equally common among the reads.
+    With ``"uniform"`` every base is held at the same frequency, which assumes
+    nothing about the library.  On a low-complexity library (43 % T, 38 % of
+    barcodes one base from another), a learned prior drifted toward T and decoded
+    background spots as poly-T sequences that land on the library's T-rich
+    barcodes; holding the prior at the library composition did not help, since it
+    also favors T.  A uniform prior stopped this and called more than twice as many
+    correct cells at a 1 % false rate, and on a balanced library it matched the
+    learned prior.  It can under-call barcodes rich in one base.
 
     **Per-cycle states** (``cycle_states``, a ``fit_kwargs``; on by default with
     ``use_whitelist``): after the whitelist refits, each cycle's base states are
@@ -4129,7 +4169,19 @@ def decode_mixture(
     kept while a read with two uncertain cycles can be rescued.  Reads can be
     decoded to decoys as easily as to library barcodes, so decoy matches still
     estimate false calls.  Adds ``barcode_uncorrected`` (the call, where
-    changed), ``mismatches``, ``library_cost`` and ``library_margin``.
+    changed), ``mismatches``, ``library_cost`` and ``library_margin``, and, with
+    ``library_decoys``, ``library_decoy_margin``: the log likelihood of each read's
+    best library candidate minus that of its best decoy candidate.  Real reads fit
+    their barcode far better than any decoy, while junk (e.g. low-signal spots
+    decoded as poly-T) fits library barcodes and decoys about equally, so this
+    ranks reads for target-decoy competition: decoy-called reads with margin at
+    most ``-s`` estimate the false library-called reads with margin at least ``s``.
+    Use exact calls for this; a corrected read's margin compares two corrections.
+    That estimate reuses the decoys that set the margin, which makes it optimistic;
+    ``library_estimation_decoys`` are decoded too but scored like library barcodes
+    (their reads' margin is also over the best ``library_decoys`` candidate), so
+    their reads at any margin cutoff estimate the false library reads at that cutoff
+    without that bias.
 
     **Q.** The phred score of each call's posterior probability given the read's
     signal, ``-10 log10(1 - P(base | signal))``, capped at 60.
@@ -4226,6 +4278,11 @@ def decode_mixture(
     :param library_decoys: Decoy barcodes added to the decoding candidates alongside
         the library barcodes (only with ``library_mismatches``), so that decoy
         matches still estimate false calls; they are not whitelist matches.
+    :param library_estimation_decoys: Decoys also added to the decoding candidates
+        (with ``library_decoys``), but counted with the library barcodes rather than
+        the decoys in ``library_decoy_margin``, so that their reads estimate the false
+        library reads at a margin cutoff.  Barcodes that are library barcodes or
+        ``library_decoys`` are dropped, with a warning.  Not whitelist matches.
     :param fit_info: If given, updated with the settings the fit used, after
         ``"auto"`` and ``"search"`` are resolved: ``fit_peak_quantile``,
         ``phasing`` (``[p, q]`` or ``None``), ``phasing_multiplier`` (with
@@ -4243,7 +4300,8 @@ def decode_mixture(
         metadata and columns ``barcode``, ``Q`` (per-cycle quality scores),
         ``Q_mean``, ``Q_min``, ``barcode_match`` when ``barcodes`` is given, and,
         with ``library_mismatches``, ``barcode_uncorrected`` and ``mismatches``
-        (NaN where the call is unchanged), ``library_cost`` and ``library_margin``.
+        (NaN where the call is unchanged), ``library_cost`` and ``library_margin``,
+        and, with ``library_decoys``, ``library_decoy_margin``.
     """
     if model is None and spots.sizes["read"] == 0:
         # nothing to fit a model to
@@ -4334,11 +4392,47 @@ def decode_mixture(
                 f"library_mismatches must be 1 or 2, got {library_mismatches}"
             )
         candidates = list(barcodes["barcode"].astype(str))
+        decoys: list[str] = []
         if library_decoys is not None:
-            candidates += [str(d) for d in library_decoys]
+            # A decoy that is also a library barcode, ignoring case as
+            # _library_index matches bases, would be merged with it or share its
+            # likelihood, giving every read of that barcode a wrong margin: drop it.
+            fold, to_label = _label_lookup([str(b) for b in model["base_labels"]])
+
+            def _bases(b: str) -> str:
+                return "".join(
+                    to_label.get(ch, ch) for ch in (b.upper() if fold else b)
+                )
+
+            targets = {_bases(b) for b in candidates}
+            given = list(dict.fromkeys(str(d) for d in library_decoys))
+            decoys = [d for d in given if _bases(d) not in targets]
+            if len(decoys) < len(given):
+                logger.warning(
+                    f"Dropped {len(given) - len(decoys):,} of {len(given):,} "
+                    "library_decoys that are library barcodes"
+                    + (" (ignoring case)" if fold else "")
+                )
+            candidates += decoys
+            if library_estimation_decoys is not None:
+                taken = targets | {_bases(d) for d in decoys}
+                given = list(dict.fromkeys(str(d) for d in library_estimation_decoys))
+                estimation = [d for d in given if _bases(d) not in taken]
+                if len(estimation) < len(given):
+                    logger.warning(
+                        f"Dropped {len(given) - len(estimation):,} of {len(given):,} "
+                        "library_estimation_decoys that are library barcodes or "
+                        "library_decoys" + (" (ignoring case)" if fold else "")
+                    )
+                candidates += estimation
+        elif library_estimation_decoys is not None:
+            raise ValueError("library_estimation_decoys needs library_decoys")
         lib = _library_index(
             candidates, model["base_labels"], spots.sizes["t"], library_mismatches
         )
+        if library_decoys is not None:
+            # kept candidates are returned as given; no decoy is a library barcode
+            lib["is_decoy"] = np.isin(np.asarray(lib["seqs"], dtype=str), decoys)
         if not set(lib["seqs"]) & set(candidates[: len(barcodes)]):
             raise ValueError(
                 "library_mismatches: no library barcode is "
@@ -4356,6 +4450,8 @@ def decode_mixture(
             ("library_cost", np.float64),
             ("library_margin", np.float64),
         ]
+        if library_decoys is not None:
+            extra_meta.append(("library_decoy_margin", np.float64))
     if model.get("unmix") is not None:
         fit_cycles = np.asarray(model.get("cycles", []))
         if not np.array_equal(fit_cycles, np.asarray(spots.t.values)):

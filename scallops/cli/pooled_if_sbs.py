@@ -9,6 +9,7 @@ reads calling, and merging of single-cell sequencing (SCS) and phenotype data.
 
 import argparse
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -983,6 +984,10 @@ def reads_pipeline(
     likelihood_decoys: str | Sequence[str] = "far",
     hotspot_factor: float | None = 10.0,
     likelihood_estimation_decoys: str | Sequence[str] | None = None,
+    min_decoy_margin: float | Literal["auto"] | None = None,
+    min_q_mean: Literal["auto"] | None = None,
+    max_false_match_rate_corrected: float = 0.05,
+    likelihood_correction: bool = True,
 ):
     """Run the reads pipeline.
 
@@ -1074,11 +1079,70 @@ def reads_pipeline(
         `likelihood_decoys` (which then only compete in decoding): "spaced", a fixed
         random quarter of :func:`~scallops.spots._spaced_decoys` (see
         :func:`_estimation_decoys`), a file or a sequence of barcodes.  ``None``
-        (default): `likelihood_decoys` estimate it.
+        (default): `likelihood_decoys` estimate it.  They are scored like library
+        barcodes in ``library_decoy_margin`` (``library_estimation_decoys`` in
+        :func:`~scallops.reads.decode_mixture`), whose margin is then over
+        `likelihood_decoys` only.
+    :param min_decoy_margin: With "likelihood", assign only reads whose
+        ``library_decoy_margin`` is at least this; "auto" chooses it with the peak
+        threshold (jointly with `threshold_peaks` "auto", else at its fixed value)
+        by :func:`_decoy_margin_thresholds` and :func:`_select_decoy_margin` on the
+        exact matches, estimating false matches from `likelihood_estimation_decoys`
+        ("spaced" if None), at `max_false_match_rate` (default 0.01).  ``None``: no
+        margin cutoff.
+    :param min_q_mean: "auto" (needs `min_decoy_margin` "auto") also chooses
+        ``Q_mean`` cutoffs from the held-out decoys: one for exact matches, jointly
+        with the peak and margin cutoffs, and one for reads decoding changed
+        (:func:`_corrected_q_mean_cuts`), whose estimated false match rate must be at
+        most `max_false_match_rate_corrected`.  ``None``: no ``Q_mean`` cutoffs
+        (beyond `read_filter`).
+    :param max_false_match_rate_corrected: With `min_q_mean` "auto", the largest
+        estimated false match rate (95% upper bound) of the decoded reads kept.
+    :param likelihood_correction: With "likelihood", assign reads whose call decoding
+        changed (corrected reads) to labels.  ``False`` still decodes within
+        `n_mismatches` (giving each read its margins) but assigns only exact calls;
+        the reads table keeps the decoded calls.
     """
     # checked before the spots are gathered and the model fit
     if mismatch_method == "likelihood":
         _check_likelihood_options(decoder, n_mismatches)
+    if min_decoy_margin is not None:
+        if mismatch_method != "likelihood":
+            raise ValueError("min_decoy_margin needs mismatch_method='likelihood'")
+        if min_decoy_margin == "auto":
+            if not _margin_peaks_supported(threshold_peaks):
+                raise ValueError(
+                    "min_decoy_margin='auto' needs threshold_peaks 'auto', 'none', "
+                    f"None or a number, got {threshold_peaks!r}"
+                )
+            if likelihood_estimation_decoys is None:
+                likelihood_estimation_decoys = "spaced"
+                logger.info(
+                    "--min-decoy-margin auto: estimating false matches from held-out "
+                    "spaced decoys (--likelihood-estimation-decoys spaced)."
+                )
+    if min_q_mean is not None:
+        if min_q_mean != "auto":
+            raise ValueError(f"min_q_mean must be 'auto' or None, got {min_q_mean!r}")
+        if min_decoy_margin != "auto" and (
+            threshold_peaks != "auto"
+            or mismatch_method == "likelihood"
+            or _resolve_threshold_peaks_method(threshold_peaks_method, decoder)
+            != "decoy"
+        ):
+            raise ValueError(
+                "min_q_mean='auto' needs min_decoy_margin='auto', or threshold_peaks "
+                "'auto' with the decoy method (without likelihood decoding)"
+            )
+        if not 0 < max_false_match_rate_corrected <= 1:
+            raise ValueError(
+                "max_false_match_rate_corrected must be in (0, 1], got "
+                f"{max_false_match_rate_corrected}"
+            )
+    if not likelihood_correction and mismatch_method != "likelihood":
+        raise ValueError(
+            "likelihood_correction=False needs mismatch_method='likelihood'"
+        )
     _check_hotspot_factor(hotspot_factor, "hotspot_factor")
 
     if not force:
@@ -1289,6 +1353,7 @@ def reads_pipeline(
             k: list(v) if isinstance(v, tuple) else v for k, v in mixture_kwargs.items()
         }
     likelihood = mismatch_method == "likelihood"
+    estimation_decoys: NDArray | None = None
     # the fit settings used, after "auto" and "search" are resolved
     fit_info: dict[str, Any] = {}
     decode_kwargs = (
@@ -1321,6 +1386,7 @@ def reads_pipeline(
         custom_metadata["scallops"]["library_decoys"] = decoys_name
         # the decoys whose decoded reads estimate the false share of decoded reads
         rate_decoys = decode_decoys = likelihood_decoys_array
+        estimation_decoys = None  # decoded, but scored like the library in the margin
         if likelihood_estimation_decoys is not None:
             estimation = _estimation_decoys(
                 likelihood_estimation_decoys, library, barcode_column
@@ -1331,7 +1397,8 @@ def reads_pipeline(
                 likelihood_decoys_array = likelihood_decoys_array[
                     ~np.isin(likelihood_decoys_array, rate_decoys)
                 ]
-                decode_decoys = np.concatenate([likelihood_decoys_array, rate_decoys])
+                decode_decoys = likelihood_decoys_array
+                estimation_decoys = rate_decoys
                 custom_metadata["scallops"].update(
                     n_library_decoys=len(likelihood_decoys_array),
                     library_estimation_decoys=estimation_name,
@@ -1346,7 +1413,14 @@ def reads_pipeline(
             decode_kwargs or {},
             library_mismatches=n_mismatches,
             library_decoys=decode_decoys,
+            library_estimation_decoys=estimation_decoys,
         )
+        if min_decoy_margin == "auto" and estimation_decoys is None:
+            raise ValueError(
+                "--min-decoy-margin auto needs held-out decoys, but the library "
+                "leaves no room for spaced ones; pass --likelihood-estimation-decoys "
+                "a file of decoys"
+            )
         custom_metadata["scallops"]["mismatch_method"] = "likelihood"
         decoy_threshold_reads = "exact"
     df_reads = _decode_reads(
@@ -1395,7 +1469,80 @@ def reads_pipeline(
     threshold_peaks_method = _resolve_threshold_peaks_method(
         threshold_peaks_method, decoder
     )
-    if threshold_peaks == "auto" and threshold_peaks_method == "decoy":
+    # reads assigned to labels need library_decoy_margin >= margin_cut
+    margin_cut: float | None = (
+        float(min_decoy_margin)
+        if min_decoy_margin is not None and min_decoy_margin != "auto"
+        else None
+    )
+    # Q_mean cutoffs for exact matches and for reads decoding changed (min_q_mean)
+    q_mean_exact: float | None = None
+    q_mean_corrected: float | None = None
+    if min_decoy_margin == "auto":
+        assert estimation_decoys is not None  # checked before decoding
+        if max_false_match_rate is None:
+            max_false_match_rate = 0.01
+        exact_query = [q for q in reads_to_labels_query if q != "barcode_match"]
+        exact_reads = df_reads.query(" & ".join(exact_query))
+        exact_reads = exact_reads[exact_reads["barcode_uncorrected"].isna()][
+            ["barcode", "peak", "library_decoy_margin"]
+            + (["Q_mean"] if min_q_mean == "auto" else [])
+        ]
+        if isinstance(exact_reads, dd.DataFrame):
+            exact_reads = exact_reads.compute()
+        if threshold_peaks == "auto":
+            peak_cuts = None  # chosen with the margin
+        elif threshold_peaks is None or threshold_peaks == "none":
+            peak_cuts = [-np.inf]
+        else:
+            peak_cuts = [float(threshold_peaks)]
+        margin_grid = _decoy_margin_thresholds(
+            exact_reads,
+            likelihood_library,
+            estimation_decoys,
+            peaks=peak_cuts,
+            q_means=_Q_MEAN_CUTS if min_q_mean == "auto" else (-np.inf,),
+        )
+        selected = _select_decoy_margin(margin_grid, max_false_match_rate)
+        margin_grid["selected"] = False
+        if selected is not None:
+            margin_grid.loc[selected.name, "selected"] = True
+        if "spots" in save_keys:
+            margin_grid.to_parquet(
+                f"{output_dir}spots{file_separator}{image_key}-peak-margin-labels.parquet",
+                index=False,
+            )
+        custom_metadata["scallops"].update(
+            threshold_peaks_method="decoy_margin",
+            max_false_match_rate=max_false_match_rate,
+        )
+        if selected is None:
+            # keep a peak cutoff the user fixed; only a chosen one falls back to none
+            threshold_peaks = (
+                None if peak_cuts is None or np.isneginf(peak_cuts[0]) else peak_cuts[0]
+            )
+        else:
+            false_match_rate = float(selected["false_match_rate"])
+            custom_metadata["scallops"]["false_match_rate"] = false_match_rate
+            peak_cut = float(selected["threshold"])
+            threshold_peaks = None if np.isneginf(peak_cut) else peak_cut
+            if threshold_peaks is not None:
+                custom_metadata["scallops"]["threshold_peaks"] = threshold_peaks
+            margin_value = float(selected["min_decoy_margin"])
+            margin_cut = None if np.isneginf(margin_value) else margin_value
+            q_text = ""
+            if min_q_mean == "auto":
+                q_value = float(selected["min_q_mean"])
+                q_mean_exact = None if np.isneginf(q_value) else q_value
+                q_text = f", Q_mean >= {q_value:g} (exact matches)"
+            logger.info(
+                "Peak and decoy margin cutoffs for assigning reads to labels: peak > "
+                f"{peak_cut:.4g}, library_decoy_margin >= {margin_value:g}{q_text}; "
+                "estimated false match rate of the exact library matches kept "
+                f"(held-out decoys): {false_match_rate:.2%} "
+                f"({int(selected['library_matches']):,} reads)."
+            )
+    elif threshold_peaks == "auto" and threshold_peaks_method == "decoy":
         if max_false_match_rate is None:
             max_false_match_rate = (
                 0.05 if false_match_rate_criterion == "local" else 0.01
@@ -1407,11 +1554,16 @@ def reads_pipeline(
         decoy_mismatches = (
             0 if decoy_threshold_reads == "exact" else (n_mismatches or 0)
         )
+        q_grid = min_q_mean == "auto"
         peak_thresholds_lower_df = thresholds_from_decoys(
-            df_reads_uncorrected.query(" & ".join(decoy_query))[["barcode", "peak"]],
+            df_reads_uncorrected.query(" & ".join(decoy_query))[
+                ["barcode", "peak"] + (["Q_mean"] if min_q_mean == "auto" else [])
+            ],
             barcodes=df_barcode["barcode"],
             n_mismatches=decoy_mismatches,
             delta_mismatches=delta_mismatches,
+            filter_column="Q_mean" if q_grid else None,
+            filter_thresholds=_Q_MEAN_CUTS[1:] if q_grid else None,
         )
         selected = select_threshold_from_decoys(
             peak_thresholds_lower_df,
@@ -1452,6 +1604,17 @@ def reads_pipeline(
                 "Estimated false match rate of the library matches discarded by the "
                 f"peak threshold: {rate_below:.2%}."
             )
+        if min_q_mean == "auto":
+            q_cut = None if selected is None else float(selected["filter_threshold"])
+            if q_cut is not None and np.isfinite(q_cut):
+                # with the decoy path the cut applies to all reads (strict, as in the grid)
+                reads_to_labels_query.append(f"(Q_mean > {q_cut})")
+                logger.info(
+                    f"Q_mean cutoff for assigning reads to labels: > {q_cut:g}."
+                )
+            custom_metadata["scallops"]["min_q_mean"] = (
+                q_cut if q_cut is not None and np.isfinite(q_cut) else "none"
+            )
         if selected is None:
             threshold_peaks = None  # select_threshold_from_decoys logged why
         elif np.isneginf(selected["threshold"]):
@@ -1486,6 +1649,20 @@ def reads_pipeline(
         reads_to_labels_query.append(f"peak>{threshold_peaks}")
     elif isinstance(threshold_peaks, str) and threshold_peaks != "none":
         reads_to_labels_query.append(threshold_peaks)
+    if min_decoy_margin is not None:
+        custom_metadata["scallops"]["min_decoy_margin"] = (
+            margin_cut if margin_cut is not None else "none"
+        )
+    if margin_cut is not None:
+        # NaN margins (no candidate) pass; reads matching the library always have one
+        reads_to_labels_query.append(f"~(library_decoy_margin < {margin_cut})")
+    if min_q_mean == "auto":
+        custom_metadata["scallops"]["min_q_mean_exact"] = (
+            q_mean_exact if q_mean_exact is not None else "none"
+        )
+    if q_mean_exact is not None:
+        # exact matches only: `mismatches` is NaN for calls decoding left unchanged
+        reads_to_labels_query.append(f"((mismatches > 0) | (Q_mean >= {q_mean_exact}))")
     if likelihood:
         # reads decoded to the library are estimated from those decoded to its
         # decoys, under any peak threshold; false_match_rate (decoy threshold only)
@@ -1493,10 +1670,27 @@ def reads_pipeline(
         kept_query = [q for q in reads_to_labels_query if q != "barcode_match"]
         kept_reads = df_reads.query(" & ".join(kept_query))[
             ["barcode", "barcode_uncorrected"]
+            + (["Q_mean"] if min_q_mean == "auto" else [])
         ]
         if isinstance(kept_reads, dd.DataFrame):
             kept_reads = kept_reads.compute()
-        if hotspot_factor:
+        custom_metadata["scallops"]["likelihood_correction"] = likelihood_correction
+        if not likelihood_correction:
+            # decoding still searched within n_mismatches (margins), but only exact
+            # calls are assigned; no corrected reads, so no hotspots or their cutoff
+            n_dropped = int(
+                (
+                    kept_reads["barcode_uncorrected"].notna()
+                    & kept_reads["barcode"].astype(str).isin(set(likelihood_library))
+                ).sum()
+            )
+            reads_to_labels_query.append("~(mismatches > 0)")
+            kept_reads = kept_reads[kept_reads["barcode_uncorrected"].isna()]
+            logger.info(
+                f"--no-likelihood-correction: not assigning {n_dropped:,} reads decoded "
+                "to the library; only exact calls are assigned."
+            )
+        if hotspot_factor and likelihood_correction:
             hot, counts = _hotspots(kept_reads, likelihood_library, hotspot_factor)
             n_decoded = counts.pop("n_decoded")
             custom_metadata["scallops"].update(hotspot_factor=hotspot_factor, **counts)
@@ -1533,6 +1727,51 @@ def reads_pipeline(
             df_reads = _mark_hotspots(df_reads, hot)
             reads_to_labels_query.append("~hotspot")
             kept_reads = kept_reads[~is_hot]
+        # the Q_mean cutoff for decoded reads comes after the hotspots: junk that
+        # recurs on a few candidates sits at middling Q_mean, so removing it first
+        # lets a lower cutoff meet the rate and keeps more real decoded reads
+        if min_q_mean == "auto" and likelihood_correction:
+            q_grid = _corrected_q_mean_cuts(
+                kept_reads,
+                likelihood_library,
+                rate_decoys,
+                q_means=_Q_MEAN_CUTS_CORRECTED,
+            )
+            q_mean_corrected = _select_corrected_q_mean(
+                q_grid, max_false_match_rate_corrected
+            )
+            q_grid["selected"] = q_grid["min_q_mean"] == q_mean_corrected
+            if "spots" in save_keys:
+                q_grid.to_parquet(
+                    f"{output_dir}spots{file_separator}{image_key}"
+                    "-q-mean-corrected.parquet",
+                    index=False,
+                )
+            custom_metadata["scallops"].update(
+                max_false_match_rate_corrected=max_false_match_rate_corrected,
+                min_q_mean_corrected=(
+                    "none"
+                    if np.isneginf(q_mean_corrected)
+                    else "all"
+                    if np.isposinf(q_mean_corrected)
+                    else q_mean_corrected
+                ),
+            )
+            if np.isposinf(q_mean_corrected):
+                reads_to_labels_query.append("~(mismatches > 0)")
+            elif np.isfinite(q_mean_corrected):
+                reads_to_labels_query.append(
+                    f"~((mismatches > 0) & (Q_mean < {q_mean_corrected}))"
+                )
+                logger.info(
+                    f"Q_mean cutoff for reads decoded to the library: "
+                    f"Q_mean >= {q_mean_corrected:g} (estimated false match rate at "
+                    f"most {max_false_match_rate_corrected:.0%}, 95% upper bound)."
+                )
+            changed = kept_reads["barcode_uncorrected"].notna()
+            kept_reads = kept_reads[
+                ~changed | (kept_reads["Q_mean"] >= q_mean_corrected)
+            ]
         rates = _likelihood_false_match_rates(
             kept_reads, likelihood_library, rate_decoys, false_match_rate
         )
@@ -2006,6 +2245,232 @@ def _likelihood_false_match_rates(
     )
 
 
+_DECOY_MARGIN_CUTS = (-np.inf, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20)
+# Q_mean cutoffs searched by --min-q-mean auto (reads with Q_mean >= cutoff are kept)
+_Q_MEAN_CUTS = (-np.inf, 5, 10, 15, 20, 25, 30, 35, 40)
+# finer cutoffs for decoded reads: one cutoff over a steep false-rate curve, where a
+# coarse step can miss the target rate by a fraction of a percent and drop many reads
+_Q_MEAN_CUTS_CORRECTED = (-np.inf, *np.arange(1.0, 41.0))
+
+
+def _margin_peaks_supported(threshold_peaks: float | str | None) -> bool:
+    """Whether ``--min-decoy-margin auto`` can work with ``threshold_peaks``: auto
+    (chosen jointly), none, or a number (fixed); not a query."""
+    if threshold_peaks is None or isinstance(threshold_peaks, (int, float)):
+        return True
+    if threshold_peaks in ("auto", "none"):
+        return True
+    try:
+        float(threshold_peaks)
+    except ValueError:
+        return False
+    return True
+
+
+def _decoy_margin_thresholds(
+    reads: pd.DataFrame,
+    library: Sequence[str],
+    decoys: Sequence[str],
+    peaks: Sequence[float] | None = None,
+    margins: Sequence[float] = _DECOY_MARGIN_CUTS,
+    confidence: float = 0.95,
+    q_means: Sequence[float] = (-np.inf,),
+) -> pd.DataFrame:
+    """Estimated false match rates of exact library matches for a grid of peak,
+    target-decoy margin and (optionally) ``Q_mean`` cutoffs, from held-out decoys.
+
+    ``decoys`` are decoded like library barcodes, and their margin is over the same
+    competing decoys (``library_estimation_decoys`` in
+    :func:`~scallops.reads.decode_mixture`), so at any pair of cutoffs a junk read is
+    about as likely to be kept as a decoy match as a library match: the false
+    library matches kept are estimated as the decoy matches kept, scaled by library
+    over decoy barcodes.  The decoys are not those the margin is measured against,
+    which would make the estimate optimistic.
+
+    :param reads: Exact calls (``barcode`` unchanged by decoding), with ``barcode``,
+        ``peak`` and ``library_decoy_margin``.  Other reads are ignored.
+    :param library: Library barcodes.
+    :param decoys: The held-out decoys.
+    :param peaks: Peak cutoffs (reads with ``peak > cutoff`` are kept); default
+        ``-inf`` and the quantiles 0 to 0.99, in steps of 0.005, of the peaks of the
+        library and decoy matches.
+    :param margins: Margin cutoffs (reads with ``library_decoy_margin >= cutoff``
+        are kept).
+    :param confidence: Level of ``false_match_rate_upper``, from a Poisson upper
+        bound on the decoy matches.
+    :param q_means: ``Q_mean`` cutoffs (reads with ``Q_mean >= cutoff`` are kept;
+        ``reads`` then needs ``Q_mean``).  Junk spots called without real signal have
+        a low ``Q_mean`` at any peak, so a cutoff on it can let the peak cutoff drop.
+        Default: no cutoff.
+    :return: One row per combination: ``threshold`` (peak), ``min_decoy_margin``,
+        ``min_q_mean``, ``library_matches``, ``decoy_matches``, ``false_match_rate``
+        and ``false_match_rate_upper``.
+    """
+    from scipy.stats import gamma
+
+    library_set, decoy_set = set(map(str, library)), set(map(str, decoys))
+    if not decoy_set:
+        raise ValueError("No decoys to estimate the false match rate from")
+    scale = len(library_set) / len(decoy_set)
+    barcode = reads["barcode"].astype(str)
+    is_lib = barcode.isin(library_set).to_numpy()
+    is_decoy = barcode.isin(decoy_set).to_numpy()
+    peak = reads["peak"].to_numpy(dtype=float)
+    margin = reads["library_decoy_margin"].to_numpy(dtype=float)
+    q_means = np.asarray(q_means, dtype=float)
+    if np.isneginf(q_means).all():
+        q_mean = np.zeros(len(reads))  # no Q_mean cutoff: the column is not needed
+    else:
+        q_mean = reads["Q_mean"].to_numpy(dtype=float)
+    if peaks is None:
+        matched = peak[(is_lib | is_decoy) & np.isfinite(peak)]
+        q = (
+            np.unique(np.quantile(matched, np.linspace(0, 0.99, 199)))
+            if len(matched)
+            else np.zeros(0)
+        )
+        peaks = np.r_[-np.inf, q]
+    peaks = np.asarray(peaks, dtype=float)
+    rows = []
+    for qc, m in itertools.product(q_means, margins):
+        # a NaN margin (no candidate) never passes a finite cutoff
+        keep = np.ones(len(margin), bool) if np.isneginf(m) else margin >= m
+        if not np.isneginf(qc):
+            keep &= q_mean >= qc
+        lib_peaks = np.sort(peak[is_lib & keep])
+        decoy_peaks = np.sort(peak[is_decoy & keep])
+        n_lib = len(lib_peaks) - np.searchsorted(lib_peaks, peaks, side="right")
+        n_decoy = len(decoy_peaks) - np.searchsorted(decoy_peaks, peaks, side="right")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rate = np.where(n_lib > 0, np.minimum(n_decoy * scale / n_lib, 1.0), np.nan)
+            upper = np.where(
+                n_lib > 0,
+                np.minimum(gamma.ppf(confidence, n_decoy + 1) * scale / n_lib, 1.0),
+                np.nan,
+            )
+        rows.append(
+            pd.DataFrame(
+                dict(
+                    threshold=peaks,
+                    min_decoy_margin=float(m),
+                    min_q_mean=float(qc),
+                    library_matches=n_lib,
+                    decoy_matches=n_decoy,
+                    false_match_rate=rate,
+                    false_match_rate_upper=upper,
+                )
+            )
+        )
+    return pd.concat(rows, ignore_index=True)
+
+
+def _select_decoy_margin(
+    grid: pd.DataFrame, max_false_match_rate: float
+) -> pd.Series | None:
+    """The row of :func:`_decoy_margin_thresholds` keeping the most estimated true
+    library matches (``library_matches * (1 - false_match_rate)``) among those whose
+    ``false_match_rate_upper`` is at most ``max_false_match_rate``; on ties, the
+    lowest ``Q_mean`` (if searched), margin and then peak cutoff.  None, with a
+    warning, if none qualifies."""
+    ok = grid[grid["false_match_rate_upper"] <= max_false_match_rate]
+    if len(ok) == 0:
+        rate = grid["false_match_rate_upper"]
+        if rate.isna().all():
+            logger.warning("No exact library matches; reads are not filtered.")
+        else:
+            best = grid.loc[rate.idxmin()]
+            logger.warning(
+                "No pair of peak and decoy margin cutoffs has an estimated false match "
+                f"rate (upper confidence bound) <= {max_false_match_rate:.2%}; the "
+                f"lowest is {rate.min():.2%} at peak > {best['threshold']:.4g} and "
+                f"margin >= {best['min_decoy_margin']:g}. Reads are not filtered."
+            )
+        return None
+    true_matches = ok["library_matches"] * (1 - ok["false_match_rate"])
+    best = true_matches[true_matches == true_matches.max()].index
+    order = [c for c in ("min_q_mean", "min_decoy_margin", "threshold") if c in ok]
+    return ok.loc[best].sort_values(order).iloc[0]
+
+
+def _corrected_q_mean_cuts(
+    reads: pd.DataFrame,
+    library: Sequence[str],
+    decoys: Sequence[str],
+    q_means: Sequence[float] = _Q_MEAN_CUTS,
+    confidence: float = 0.95,
+) -> pd.DataFrame:
+    """Estimated false match rates of the reads likelihood decoding changed, for
+    ``Q_mean`` cutoffs, from held-out decoys.
+
+    Reads decoded to the held-out decoys (scored like library barcodes) estimate the
+    false reads among those decoded to the library, as in
+    :func:`_likelihood_false_match_rates`.  Decoded reads have a higher false share
+    than exact matches, mostly from junk spots called without real signal, whose
+    ``Q_mean`` is low, so they get their own cutoff.
+
+    :param reads: Kept reads with ``barcode``, ``barcode_uncorrected`` (set where
+        decoding changed the call) and ``Q_mean``; exact calls are ignored.
+    :param library: Library barcodes.
+    :param decoys: The held-out decoys.
+    :param q_means: ``Q_mean`` cutoffs (reads with ``Q_mean >= cutoff`` are kept).
+    :param confidence: Level of ``false_match_rate_upper`` (Poisson upper bound).
+    :return: One row per cutoff: ``min_q_mean``, ``library_matches``,
+        ``decoy_matches``, ``false_match_rate`` and ``false_match_rate_upper``.
+    """
+    from scipy.stats import gamma
+
+    library_set, decoy_set = set(map(str, library)), set(map(str, decoys))
+    if not decoy_set:
+        raise ValueError("No decoys to estimate the false match rate from")
+    scale = len(library_set) / len(decoy_set)
+    changed = reads["barcode_uncorrected"].notna().to_numpy()
+    barcode = reads["barcode"].astype(str)
+    q = reads["Q_mean"].to_numpy(dtype=float)
+    lib_q = np.sort(q[changed & barcode.isin(library_set).to_numpy()])
+    decoy_q = np.sort(q[changed & barcode.isin(decoy_set).to_numpy()])
+    cuts = np.asarray(q_means, dtype=float)
+    n_lib = len(lib_q) - np.searchsorted(lib_q, cuts, side="left")
+    n_decoy = len(decoy_q) - np.searchsorted(decoy_q, cuts, side="left")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rate = np.where(n_lib > 0, np.minimum(n_decoy * scale / n_lib, 1.0), np.nan)
+        upper = np.where(
+            n_lib > 0,
+            np.minimum(gamma.ppf(confidence, n_decoy + 1) * scale / n_lib, 1.0),
+            np.nan,
+        )
+    return pd.DataFrame(
+        dict(
+            min_q_mean=cuts,
+            library_matches=n_lib,
+            decoy_matches=n_decoy,
+            false_match_rate=rate,
+            false_match_rate_upper=upper,
+        )
+    )
+
+
+def _select_corrected_q_mean(grid: pd.DataFrame, max_false_match_rate: float) -> float:
+    """The ``Q_mean`` cutoff of :func:`_corrected_q_mean_cuts` keeping the most
+    estimated true decoded library reads among those whose
+    ``false_match_rate_upper`` is at most ``max_false_match_rate`` (lowest cutoff on
+    ties); ``inf`` (no decoded reads kept), with a warning, if none qualifies, and
+    ``-inf`` if there are no decoded library reads."""
+    if (grid["library_matches"] == 0).all():
+        return -np.inf
+    ok = grid[grid["false_match_rate_upper"] <= max_false_match_rate]
+    if len(ok) == 0:
+        logger.warning(
+            "No Q_mean cutoff gives reads decoded to the library an estimated false "
+            f"match rate (upper confidence bound) <= {max_false_match_rate:.2%}; the "
+            f"lowest is {grid['false_match_rate_upper'].min():.2%}. Decoded reads are "
+            "not assigned to labels."
+        )
+        return np.inf
+    true_matches = ok["library_matches"] * (1 - ok["false_match_rate"])
+    best = ok[true_matches == true_matches.max()]
+    return float(best["min_q_mean"].min())
+
+
 def _check_likelihood_options(decoder: str, n_mismatches: int | None) -> None:
     """Check the options ``--mismatch-method likelihood`` needs.
 
@@ -2030,6 +2495,46 @@ def _decodable_library(
         for b in library
     ]
     return library[np.asarray(keep, dtype=bool)].astype(object)
+
+
+def _resolve_mixture_defaults(arguments: argparse.Namespace) -> None:
+    """Fill in the decoder-dependent defaults of ``--min-q-mean`` and
+    ``--false-match-rate-criterion`` in place.
+
+    With ``--decoder mixture``, ``--min-q-mean`` defaults to ``auto`` wherever a
+    ``Q_mean`` search applies (``--min-decoy-margin auto``, or ``--threshold-peaks
+    auto`` with the decoy method and without likelihood decoding). With a ``Q_mean``
+    cutoff on the decoy path, the decoy criterion defaults to ``overall``. ``--min-q-mean none`` turns the search off.
+    Other decoders keep no ``Q_mean`` cutoff and the ``local`` criterion.
+
+    :param arguments: Parsed ``pooled-sbs reads`` arguments.
+    """
+    min_q_mean = getattr(arguments, "min_q_mean", None)
+    if min_q_mean == "none":
+        arguments.min_q_mean = None
+    elif min_q_mean is None and arguments.decoder == "mixture":
+        likelihood = getattr(arguments, "mismatch_method", None) == "likelihood" and (
+            getattr(arguments, "n_mismatches", None)
+        )
+        decoy_auto = (
+            arguments.threshold_peaks == "auto"
+            and _resolve_threshold_peaks_method(
+                arguments.threshold_peaks_method, arguments.decoder
+            )
+            == "decoy"
+        )
+        margin_auto = getattr(arguments, "min_decoy_margin", None) == "auto"
+        if margin_auto or (decoy_auto and not likelihood):
+            arguments.min_q_mean = "auto"
+            logger.info("--decoder mixture: using --min-q-mean auto by default.")
+    # `overall` relies on the Q_mean cutoff to remove the low-peak false matches
+    # that `local` would cut, so it is the default only on the Q_mean decoy path
+    if (
+        arguments.false_match_rate_criterion is None
+        and arguments.min_q_mean == "auto"
+        and getattr(arguments, "min_decoy_margin", None) != "auto"
+    ):
+        arguments.false_match_rate_criterion = "overall"
 
 
 def _check_decoy_options(arguments: argparse.Namespace) -> None:
@@ -2092,6 +2597,54 @@ def _check_decoy_options(arguments: argparse.Namespace) -> None:
             "--hotspot-factor only applies with --mismatches and "
             "--mismatch-method likelihood; ignored."
         )
+    min_margin = getattr(arguments, "min_decoy_margin", None)
+    if min_margin is not None:
+        if not likelihood:
+            raise ValueError(
+                "--min-decoy-margin needs --decoder mixture --mismatches 1 or 2 "
+                "--mismatch-method likelihood"
+            )
+        if min_margin == "auto" and not _margin_peaks_supported(
+            arguments.threshold_peaks
+        ):
+            raise ValueError(
+                "--min-decoy-margin auto needs --threshold-peaks auto, none or a "
+                f"number, got {arguments.threshold_peaks!r}"
+            )
+        if min_margin == "auto" and arguments.false_match_rate_criterion == "local":
+            logger.warning(
+                "--min-decoy-margin auto uses the overall false match rate; "
+                "--false-match-rate-criterion local is ignored."
+            )
+    if getattr(arguments, "min_q_mean", None) is not None and min_margin != "auto":
+        decoy_auto = (
+            arguments.threshold_peaks == "auto"
+            and _resolve_threshold_peaks_method(
+                arguments.threshold_peaks_method, arguments.decoder
+            )
+            == "decoy"
+        )
+        if likelihood or not decoy_auto:
+            raise ValueError(
+                "--min-q-mean auto needs --min-decoy-margin auto, or --threshold-peaks "
+                "auto with the decoy method (without --mismatch-method likelihood)"
+            )
+    if getattr(arguments, "no_likelihood_correction", False) and not likelihood:
+        raise ValueError(
+            "--no-likelihood-correction needs --decoder mixture --mismatches 1 or 2 "
+            "--mismatch-method likelihood"
+        )
+    rate_corrected = getattr(arguments, "max_false_match_rate_corrected", None)
+    if rate_corrected is not None:
+        if getattr(arguments, "min_q_mean", None) is None or not likelihood:
+            logger.warning(
+                "--max-false-match-rate-corrected only applies with --min-q-mean "
+                "auto and --mismatch-method likelihood; ignored."
+            )
+        elif not 0 < rate_corrected <= 1:
+            raise ValueError(
+                f"--max-false-match-rate-corrected must be in (0, 1], got {rate_corrected}"
+            )
     decoys = getattr(arguments, "likelihood_decoys", None)
     if decoys is not None and not likelihood:
         logger.warning(
@@ -2217,9 +2770,10 @@ def _crosstalk_method(
 
 def _mixture_kwargs(arguments: argparse.Namespace) -> dict[str, Any]:
     """Keywords for :func:`~scallops.reads.decode_mixture` from the ``--mixture-*``
-    options that were given, with ``fit_peak_quantile="auto"`` and
-    ``phasing="search"`` unless ``--mixture-fit-peak-quantile`` or
-    ``--mixture-phasing`` is given; empty (with a warning if options were
+    options that were given, with ``fit_peak_quantile="auto"``,
+    ``phasing="search"`` and ``base_prior="uniform"`` unless
+    ``--mixture-fit-peak-quantile``, ``--mixture-phasing`` or
+    ``--mixture-base-prior`` is given; empty (with a warning if options were
     given) unless ``--decoder mixture``.
 
     :param arguments: Parsed ``pooled-sbs reads`` arguments.
@@ -2253,6 +2807,9 @@ def _mixture_kwargs(arguments: argparse.Namespace) -> dict[str, Any]:
     )
     # per-cycle states are on by default with the whitelist refit (decode_mixture)
     kwargs.setdefault("cycle_states", bool(kwargs["use_whitelist"]))
+    # the CLI holds the base prior uniform unless --mixture-base-prior is given (a
+    # learned prior can drift toward the most common base on low-complexity libraries)
+    kwargs.setdefault("base_prior", "uniform")
     if kwargs["fit_peak_quantile"] == "none":
         kwargs["fit_peak_quantile"] = None
     if kwargs["phasing"] == "none":
@@ -2328,7 +2885,12 @@ def reads_main(arguments: argparse.Namespace):
     save_keys = ["reads", "labels", "crosstalk"]
     if arguments.save_bases:
         save_keys.append("bases")
-    if threshold_peaks == "auto" or threshold_peaks_crosstalk_correction == "auto":
+    min_decoy_margin = getattr(arguments, "min_decoy_margin", None)
+    if (
+        threshold_peaks == "auto"
+        or threshold_peaks_crosstalk_correction == "auto"
+        or min_decoy_margin == "auto"
+    ):
         save_keys.append("spots")
     label_name = arguments.label_name
     labels_only = not arguments.all_labels
@@ -2338,6 +2900,7 @@ def reads_main(arguments: argparse.Namespace):
     )
 
     bases = list(arguments.bases)
+    _resolve_mixture_defaults(arguments)
     _check_decoy_options(arguments)
     mixture_kwargs = _mixture_kwargs(arguments)
     encoding = arguments.encoding
@@ -2423,5 +2986,13 @@ def reads_main(arguments: argparse.Namespace):
                 ),
                 likelihood_estimation_decoys=getattr(
                     arguments, "likelihood_estimation_decoys", None
+                ),
+                min_decoy_margin=min_decoy_margin,
+                min_q_mean=getattr(arguments, "min_q_mean", None),
+                max_false_match_rate_corrected=_value_or(
+                    getattr(arguments, "max_false_match_rate_corrected", None), 0.05
+                ),
+                likelihood_correction=not getattr(
+                    arguments, "no_likelihood_correction", False
                 ),
             )

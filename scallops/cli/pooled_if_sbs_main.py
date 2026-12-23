@@ -168,6 +168,20 @@ def _mixture_phasing(value: str) -> tuple[float, float] | str | None:
     return p, q
 
 
+def _min_decoy_margin(value: str) -> float | str:
+    """Parse ``--min-decoy-margin``: ``auto`` or a finite number."""
+    v = value.strip().lower()
+    if v == "auto":
+        return v
+    try:
+        m = float(v)
+    except ValueError:
+        m = math.nan
+    if not math.isfinite(m):
+        raise argparse.ArgumentTypeError(f"must be a number or 'auto', got {value!r}")
+    return m
+
+
 def _create_reads_parser(subparsers, default_help):
     """Creates the parser for the reads command.
 
@@ -211,7 +225,8 @@ def _create_reads_parser(subparsers, default_help):
         "bases by the angle of the two channel intensities; `se` calls bases by "
         "projecting intensities onto each base's channel pattern. `mixture`, `polar` "
         "and `se` cap quality scores (Q) at 60 and default to "
-        "`--threshold-peaks-method decoy`.",
+        "`--threshold-peaks-method decoy`; `mixture` also defaults to "
+        "`--min-q-mean auto` and, with it, `--false-match-rate-criterion overall`.",
     )
     parser.add_argument(
         "--encoding",
@@ -271,12 +286,16 @@ def _create_reads_parser(subparsers, default_help):
     )
     mixture.add_argument(
         "--mixture-base-prior",
-        choices=["learned", "library"],
-        help="Per-cycle base frequencies used in fitting and calling: `learned` "
-        "(default) estimates them; `library` holds them at each cycle's base "
-        "composition in the barcode library, which keeps a fit that converges to a "
-        "wrong solution from learning it, but assumes barcodes are about "
-        "equally common.",
+        choices=["learned", "library", "uniform"],
+        help="Per-cycle base frequencies used in fitting and calling: `uniform` "
+        "(default) holds every base at the same frequency, which keeps the fit from "
+        "drifting toward the most common base (on low-complexity libraries, e.g. rich "
+        "in one base, a learned prior can decode background spots as runs of that "
+        "base); `learned` estimates them, which can call slightly more reads on "
+        "balanced libraries and 2- or 3-channel encodings; "
+        "`library` holds them at each cycle's base composition in the barcode "
+        "library, which keeps a fit that converges to a wrong solution from "
+        "learning it, but assumes barcodes are about equally common.",
     )
     mixture.add_argument(
         "--no-mixture-use-whitelist",
@@ -314,8 +333,9 @@ def _create_reads_parser(subparsers, default_help):
         type=float,
         help="Assign to labels only reads with mean base quality `Q_mean` at or above "
         "this value (Phred scale; capped at 60 for the mixture, polar and se "
-        "decoders). Also applies to the reads used by `--threshold-peaks auto`. The "
-        "reads table is not filtered.",
+        "decoders). Also applies to the reads used to choose cutoffs automatically "
+        "(`--threshold-peaks auto`, `--min-decoy-margin auto`, `--min-q-mean auto`). "
+        "The reads table is not filtered.",
     )
 
     parser.add_argument(
@@ -324,8 +344,12 @@ def _create_reads_parser(subparsers, default_help):
         type=int,
         help="Correct reads within this many mismatches of a barcode in `--barcodes` "
         "(default: no correction). With `--mismatch-method hamming` (default), a read "
-        "is corrected only if exactly one barcode is closest. See also "
-        "`--mismatch-method` and `--decoy-threshold-reads`.",
+        "is corrected only if exactly one barcode is closest. With `--mismatch-method "
+        "likelihood`, how far from each call to look for library and decoy "
+        "candidates: they are scored by the read's base posteriors, which gives each "
+        "read its margins, and the best one replaces the call (correction) unless "
+        "`--no-likelihood-correction` is given. See also `--mismatch-method` and "
+        "`--decoy-threshold-reads`.",
     )
     parser.add_argument(
         "--expand-labels-distance",
@@ -360,13 +384,17 @@ def _create_reads_parser(subparsers, default_help):
         "--false-match-rate-criterion",
         default=None,
         choices=["local", "overall"],
-        help="For `--threshold-peaks-method decoy`: `local` (default) takes the "
+        help="For `--threshold-peaks-method decoy`: `local` takes the "
         "lowest threshold where both the reads just above it and all kept matches "
         "have an estimated false match rate of at most `--max-false-match-rate`, so "
         "a pile of low-peak spots with mostly false matches is cut. `overall` takes "
         "the lowest threshold where all kept matches together have an estimated false "
         "match rate (upper confidence bound) of at most `--max-false-match-rate`. If "
-        "no threshold qualifies, reads are not filtered by peak.",
+        "no threshold qualifies, reads are not filtered by peak. Default: `overall` "
+        "with `--min-q-mean auto` (the `--decoder mixture` default), whose `Q_mean` "
+        "cutoff removes the low-peak false matches `local` targets; `local` "
+        "otherwise. Ignored, with a "
+        "warning, with `--min-decoy-margin auto`, which always uses `overall`.",
     )
     parser.add_argument(
         "--max-false-match-rate",
@@ -374,7 +402,8 @@ def _create_reads_parser(subparsers, default_help):
         default=None,
         help="For `--threshold-peaks-method decoy`: largest acceptable estimated share "
         "of barcode matches that are false, at the threshold for the `local` criterion "
-        "(default 0.05) or of all kept matches for `overall` (default 0.01).",
+        "(default 0.05) or of all kept matches for `overall` (default 0.01). With "
+        "`--min-decoy-margin auto`: of all kept exact matches (default 0.01).",
     )
     parser.add_argument(
         "--decoy-threshold-reads",
@@ -393,14 +422,31 @@ def _create_reads_parser(subparsers, default_help):
         default=None,
         choices=["hamming", "likelihood"],
         help="With `--mismatches`: correct calls to the closest library barcode "
-        "(`hamming`, default, any decoder), or decode them against the "
-        "library and decoys within `--mismatches` by the posteriors of their bases "
-        "(`likelihood`; `--decoder mixture` only, with `--mismatches 1` or `2`): the best candidate replaces the call if it costs at most 6 "
-        "log-likelihood units and beats the next candidate by at least 2. The decoy "
-        "threshold is then always chosen from exact matches, as with "
-        "`--decoy-threshold-reads exact`; the metadata also records the estimated "
-        "false match rates of the decoded reads (`false_match_rate_corrected`) and of "
-        "all library matches kept (`false_match_rate_kept`).",
+        "(`hamming`, default, any decoder), or decode them by likelihood "
+        "(`likelihood`; `--decoder mixture` only, with `--mismatches 1` or `2`). "
+        "Likelihood decoding scores every library barcode and decoy within "
+        "`--mismatches` of the call (the search radius) by the posteriors of its "
+        "bases. Each read gets `library_decoy_margin`, its best library candidate's "
+        "log likelihood minus its best decoy's, used by `--min-decoy-margin`. The best "
+        "candidate replaces the call if it costs at most 6 log-likelihood units and "
+        "beats the next candidate by at least 2; `--no-likelihood-correction` keeps "
+        "such corrected reads out of label assignment. The decoy threshold is always "
+        "chosen from exact matches, as with `--decoy-threshold-reads exact`; with "
+        "`--min-q-mean auto`, corrected reads get their own `Q_mean` cutoff "
+        "(`--max-false-match-rate-corrected`), since without one many are false. The "
+        "metadata records the estimated false match rates of the corrected reads "
+        "(`false_match_rate_corrected`) and of all library matches kept "
+        "(`false_match_rate_kept`).",
+    )
+    parser.add_argument(
+        "--no-likelihood-correction",
+        action="store_true",
+        help="With `--mismatch-method likelihood`: still decode against the library "
+        "and decoys within `--mismatches` (for `library_decoy_margin` and the margin "
+        "and `Q_mean` cutoffs), but assign only exact calls to labels, not reads whose "
+        "call decoding changed. The reads table keeps the decoded calls. Default: "
+        "assign corrected reads too (with `--min-q-mean auto`, those above their own "
+        "`Q_mean` cutoff).",
     )
     parser.add_argument(
         "--likelihood-decoys",
@@ -423,13 +469,16 @@ def _create_reads_parser(subparsers, default_help):
         "--likelihood-estimation-decoys",
         default=None,
         metavar="{spaced,FILE}",
-        help="`--decoder mixture` only. With `--mismatch-method likelihood`, more decoys added to decoding to "
-        "estimate the false share of decoded reads, in place of `--likelihood-decoys`, "
-        "which then only compete with the library: `spaced` is a fixed random quarter "
-        "of the spaced decoys (see `--likelihood-decoys`), which collect false calls "
-        "as library barcodes do, while far decoys keep taking junk reads; or a file "
-        "of decoys, a local path or URL, used as given. Default: `--likelihood-decoys` "
-        "estimate it.",
+        help="`--decoder mixture` only. With `--mismatch-method likelihood`: decoys "
+        "decoded and scored like library barcodes, whose reads estimate the false "
+        "share of library reads (corrected reads, and with `--min-decoy-margin auto` "
+        "exact matches too) in place of `--likelihood-decoys`, which then only compete "
+        "with the library. `spaced`: a fixed random quarter of the spaced decoys (see "
+        "`--likelihood-decoys`), which collect false calls as library barcodes do; "
+        "with `--likelihood-decoys spaced`, that quarter is taken out of the "
+        "competing decoys. Or a file of decoys, a local path or URL, used as given. "
+        "Default: `spaced` with `--min-decoy-margin auto`, otherwise none "
+        "(`--likelihood-decoys` estimate it).",
     )
     parser.add_argument(
         "--hotspot-factor",
@@ -439,8 +488,52 @@ def _create_reads_parser(subparsers, default_help):
         "(library or decoy) that collect more than this many times the decoded reads "
         "their exact matches predict (and more than 20), as reads of a recurring junk "
         "sequence decoded to the nearest candidate. Decoys are credited with at least "
-        "the median library barcode's exact matches. 0 keeps them; otherwise at least 1. Default: 10. The reads "
-        "table keeps all reads, with a `hotspot` column.",
+        "the median library barcode's exact matches. 0 keeps them; otherwise at least "
+        "1. Default: 10. With `--min-q-mean auto`, hotspots are found after the "
+        "corrected reads' `Q_mean` cutoff; skipped with `--no-likelihood-correction`. "
+        "The reads table keeps all reads, with a `hotspot` column.",
+    )
+    parser.add_argument(
+        "--min-decoy-margin",
+        type=_min_decoy_margin,
+        default=None,
+        help="`--decoder mixture` only. With `--mismatch-method likelihood`: assign "
+        "only reads whose likelihood beats that of their best competing decoy by at "
+        "least this many log units (`library_decoy_margin`), as junk fits library "
+        "barcodes and decoys about equally. A number, or `auto` to choose it jointly "
+        "with the peak threshold (with `--threshold-peaks auto`; a number there "
+        "fixes the peak cutoff), keeping the most estimated true library matches "
+        "whose estimated false match rate (95%% upper bound) is at most "
+        "`--max-false-match-rate` (default 0.01). The rate is estimated from "
+        "held-out decoys scored like library barcodes, `--likelihood-estimation-"
+        "decoys` (`spaced` unless given), since the decoys the margin is measured "
+        "against underestimate it; `--likelihood-decoys spaced` is recommended. "
+        "Default: no margin cutoff.",
+    )
+    parser.add_argument(
+        "--min-q-mean",
+        choices=["auto", "none"],
+        default=None,
+        help="`--decoder mixture` only. With `--min-decoy-margin auto`: also choose "
+        "`Q_mean` cutoffs from the held-out decoys, one for exact library matches "
+        "(jointly with the peak and margin cutoffs, at `--max-false-match-rate`) and "
+        "one for reads decoding changed (at `--max-false-match-rate-corrected`). "
+        "With `--threshold-peaks auto` and the decoy method (no likelihood "
+        "decoding): choose one `Q_mean` cutoff, applied to all reads, jointly with "
+        "the peak threshold under `--false-match-rate-criterion`. "
+        "Spots called without real signal have a low `Q_mean` at any peak, so the "
+        "peak cutoff can drop, and most false decoded reads are removed. `none` turns "
+        "the cutoffs off. Default: `auto` for `--decoder mixture` wherever one of the "
+        "two searches above applies, otherwise no `Q_mean` cutoffs.",
+    )
+    parser.add_argument(
+        "--max-false-match-rate-corrected",
+        type=float,
+        default=None,
+        help="With `--min-q-mean auto` and `--mismatch-method likelihood`: largest "
+        "estimated false match rate (95%% upper bound) of the corrected reads kept, "
+        "which sets their `Q_mean` cutoff; if no cutoff meets it, corrected reads are "
+        "not assigned. Default: 0.05.",
     )
     parser.add_argument(
         "--threshold-peaks-crosstalk",
@@ -507,7 +600,9 @@ def _create_reads_parser(subparsers, default_help):
     parser.add_argument(
         "--all-labels",
         action="store_true",
-        help="Call reads both in and outside labels.",
+        help="Also call spots outside labels; they are written to the reads table "
+        "(`label` 0) but not assigned, and crosstalk is still estimated from spots "
+        "in labels. Default: only spots in labels.",
     )
 
     subset_arg(parser)
@@ -522,7 +617,9 @@ def _create_reads_parser(subparsers, default_help):
     )
     parser.add_argument(
         "--barcode-col",
-        help="Name of the barcode column in `--barcodes`.",
+        help="Name of the barcode column in `--barcodes`. Barcodes are cut to the "
+        "bases at the sequenced cycles (e.g. the first 12 of a 20-nt sgRNA), so "
+        "longer sequences can be given.",
         default="barcode",
     )
     parser.add_argument(

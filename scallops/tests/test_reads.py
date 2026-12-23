@@ -1,4 +1,5 @@
 import argparse
+import logging
 from types import SimpleNamespace
 
 import dask.array as da
@@ -957,8 +958,15 @@ def test_fit_base_mixture_base_prior():
         fit_base_mixture(spots, base_prior=np.ones((T, 3)))
     with pytest.raises(ValueError, match="non-negative"):
         fit_base_mixture(spots, base_prior=-np.ones((T, 4)))
-    with pytest.raises(ValueError, match="'learned', 'library'"):
-        fit_base_mixture(spots, base_prior="uniform")
+    with pytest.raises(ValueError, match="'learned', 'library', 'uniform'"):
+        fit_base_mixture(spots, base_prior="dirichlet")
+
+    # uniform: every base at the same frequency, held through fitting
+    model = fit_base_mixture(spots, base_prior="uniform", n_restarts=2)
+    assert model["base_prior"] == "uniform"
+    np.testing.assert_allclose(model["pi"], np.full((T, 4), 0.25))
+    calls = _calls(decode_mixture(spots, model=model))
+    assert np.mean(calls == truth) > 0.98
 
 
 @pytest.mark.basecalls
@@ -974,6 +982,9 @@ def test_decode_mixture_base_prior_library():
     assert reads["barcode_match"].mean() > 0.9
     with pytest.raises(ValueError, match="needs barcodes"):
         decode_mixture(spots, base_prior="library")
+    # uniform needs no library
+    reads = decode_mixture(spots, base_prior="uniform", n_restarts=2)
+    assert np.mean(_calls(reads) == truth) > 0.98
 
 
 @pytest.mark.basecalls
@@ -2931,7 +2942,12 @@ def test_mixture_cli_options(caplog):
         "phasing": "search",
         "use_whitelist": True,
         "cycle_states": True,
+        "base_prior": "uniform",
     }
+    learned = argparse.Namespace(
+        decoder="mixture", **{**unset, "mixture_base_prior": "learned"}
+    )
+    assert _mixture_kwargs(learned)["base_prior"] == "learned"
     no_phasing = argparse.Namespace(
         decoder="mixture", **{**unset, "mixture_phasing": "none"}
     )
@@ -3000,6 +3016,15 @@ def test_reads_parser_defaults():
     assert states.default is None
     assert states.option_strings == ["--no-mixture-cycle-states"]
     assert whitelist.const is False and states.const is False
+    # the base prior choices, passed through to decode_mixture
+    assert actions["mixture_base_prior"].choices == ["learned", "library", "uniform"]
+    from scallops.cli.pooled_if_sbs import _MIXTURE_OPTIONS, _mixture_kwargs
+
+    unset = {k: None for k in _MIXTURE_OPTIONS}
+    args = argparse.Namespace(
+        decoder="mixture", **{**unset, "mixture_base_prior": "uniform"}
+    )
+    assert _mixture_kwargs(args)["base_prior"] == "uniform"
     for removed in (
         "--mixture-use-whitelist",
         "--mixture-cycle-states",
@@ -3180,6 +3205,36 @@ def test_library_decode_rules():
     assert len(b) == len(m) == len(c) == len(g) == 0
 
 
+def test_library_decode_decoy_margin():
+    """The target-decoy margin is the best library candidate's log likelihood minus
+    the best decoy's, for exact and changed calls alike; inf without a decoy
+    candidate, -inf without a library one, NaN without either."""
+    from scallops.reads import _library_decode, _library_index
+
+    labels = list("ACGT")
+    lib = _library_index(["AAAA", "CCCC", "AAAT"], labels, 4, 1)
+    lib["is_decoy"] = np.isin(np.asarray(lib["seqs"], dtype=str), ["AAAT"])
+    calls = np.array(["AAAA", "AAAT", "CCCC", "GGGG", "AAAG"])
+    post = np.full((len(calls), 4, 4), 0.001)
+    for r, c in enumerate(calls):
+        for t, b in enumerate(c):
+            post[r, t, labels.index(b)] = 0.997
+    post[4, 3] = [0.5, 0.05, 0.05, 0.4]  # AAAG called, A next, T after
+    *_, margin = _library_decode(post, calls, lib, 6.0, 2.0, return_decoy_margin=True)
+    lp = np.log(np.clip(post, 1e-30, None))
+    # 0: exact library call, decoy one base away
+    assert margin[0] == pytest.approx(lp[0, 3, 0] - lp[0, 3, 3])
+    # 1: exact decoy call: negative
+    assert margin[1] == pytest.approx(lp[1, 3, 0] - lp[1, 3, 3]) and margin[1] < 0
+    # 2: no decoy within 1; 3: no candidate at all
+    assert np.isposinf(margin[2]) and np.isnan(margin[3])
+    # 4: uncertain call between the library barcode and the decoy
+    assert margin[4] == pytest.approx(np.log(0.5 / 0.4))
+    # unchanged results without the margin
+    plain = _library_decode(post, calls, lib, 6.0, 2.0)
+    assert len(plain) == 4
+
+
 def test_library_decode_lowercase_library():
     """A lowercase library decodes like an uppercase one: a call that is a library
     barcode is exact (no margin test, 0 mismatches), and corrections count only the
@@ -3230,6 +3285,7 @@ def test_decode_mixture_library_mismatches(use_dask):
         library_mismatches=2,
         library_decoys=decoys,
     )
+    assert "library_decoy_margin" in lik.columns
     if use_dask:
         assert {"barcode_uncorrected", "library_cost", "library_margin"} <= set(
             lik.columns
@@ -3258,6 +3314,404 @@ def test_decode_mixture_library_mismatches(use_dask):
     to_decoy = np.isin(lik["barcode"].values, decoys)
     assert to_decoy.sum() > np.isin(plain["barcode"].values, decoys).sum()
     assert not lik["barcode_match"].values[to_decoy].any()
+
+
+@pytest.mark.basecalls
+def test_decode_mixture_library_decoys_overlapping_library(caplog):
+    """Decoys that are library barcodes, exactly or ignoring case, are dropped
+    instead of giving that barcode's reads a wrong library_decoy_margin."""
+    E, labels = np.eye(4, dtype=int), list("GTAC")
+    spots, truth = _simulate_spots(E, labels, n=1000, noise=0.2, seed=6)
+    truth = np.array(["".join(r) for r in truth])
+    rng = np.random.default_rng(1)
+    lib = np.unique(truth[rng.random(len(truth)) < 0.5])
+    decoys = list(np.unique(truth[~np.isin(truth, lib)])[:30])
+    barcodes = pd.DataFrame({"barcode": lib})
+    model = fit_base_mixture(spots, encoding=E, base_labels=labels, n_restarts=2)
+    kw = dict(barcodes=barcodes, model=model, library_mismatches=2)
+    ref = decode_mixture(spots, library_decoys=decoys, **kw)
+    # the most common library barcodes, one as given and one in lower case
+    top = pd.Series(truth[np.isin(truth, lib)]).value_counts().index[:2]
+    with caplog.at_level(logging.WARNING, logger="scallops"):
+        out = decode_mixture(
+            spots, library_decoys=decoys + [top[0], top[1].lower()], **kw
+        )
+    assert "Dropped 2 of 32 library_decoys" in caplog.text
+    pd.testing.assert_frame_equal(out, ref)
+    for bc in top:
+        reads = ref["barcode"].values == bc
+        assert reads.any()
+        assert (ref["library_decoy_margin"].values[reads] > 0).all()
+
+
+def test_decode_mixture_library_estimation_decoys(caplog):
+    """Estimation decoys are decoded like the others but scored like library
+    barcodes in library_decoy_margin, so their reads get a margin over the
+    competing decoys; ones that are library barcodes or decoys are dropped."""
+    E, labels = np.eye(4, dtype=int), list("GTAC")
+    spots, truth = _simulate_spots(E, labels, n=1000, noise=0.2, seed=6)
+    truth = np.array(["".join(r) for r in truth])
+    rng = np.random.default_rng(1)
+    lib = np.unique(truth[rng.random(len(truth)) < 0.5])
+    others = np.unique(truth[~np.isin(truth, lib)])
+    decoys, estimation = list(others[:30]), list(others[30:60])
+    barcodes = pd.DataFrame({"barcode": lib})
+    model = fit_base_mixture(spots, encoding=E, base_labels=labels, n_restarts=2)
+    kw = dict(barcodes=barcodes, model=model, library_mismatches=2)
+    both = decode_mixture(spots, library_decoys=decoys + estimation, **kw)
+    with caplog.at_level(logging.WARNING, logger="scallops"):
+        out = decode_mixture(
+            spots,
+            library_decoys=decoys,
+            library_estimation_decoys=estimation + [lib[0], decoys[0]],
+            **kw,
+        )
+    assert "Dropped 2 of 32 library_estimation_decoys" in caplog.text
+    # same candidates, so the same calls; only the margin changes
+    pd.testing.assert_series_equal(out["barcode"], both["barcode"])
+    assert not out["barcode_match"][out["barcode"].isin(estimation)].any()
+    est = out["barcode"].isin(estimation).to_numpy()
+    assert est.any()
+    # as decoys their reads had no library candidate as good; as targets, they
+    # beat the competing decoys like library reads do
+    assert (both["library_decoy_margin"].to_numpy()[est] < 0).all()
+    assert (out["library_decoy_margin"].to_numpy()[est] > 0).all()
+    lib_reads = out["barcode"].isin(lib).to_numpy()
+    np.testing.assert_array_equal(
+        out["library_decoy_margin"].to_numpy()[lib_reads] > 0,
+        both["library_decoy_margin"].to_numpy()[lib_reads] > 0,
+    )
+    with pytest.raises(ValueError, match="needs library_decoys"):
+        decode_mixture(spots, library_estimation_decoys=estimation, **kw)
+
+
+def test_decoy_margin_thresholds():
+    """The peak x margin grid counts exact library and held-out decoy matches,
+    scales decoy matches by library over decoys, and the selection keeps the most
+    estimated true matches within the rate's upper bound."""
+    from scallops.cli.pooled_if_sbs import (
+        _decoy_margin_thresholds,
+        _select_decoy_margin,
+    )
+
+    library = [f"L{i}" for i in range(100)]
+    decoys = [f"D{i}" for i in range(50)]  # scale 2
+    rng = np.random.default_rng(0)
+    # real reads: high margin; junk: low margin, hitting library and decoys alike
+    real = pd.DataFrame(
+        dict(
+            barcode=rng.choice(library, 5000),
+            peak=rng.uniform(10, 100, 5000),
+            library_decoy_margin=rng.uniform(5, 30, 5000),
+        )
+    )
+    junk_bc = rng.choice(library + decoys, 1500)
+    junk = pd.DataFrame(
+        dict(
+            barcode=junk_bc,
+            peak=rng.uniform(0, 100, 1500),
+            library_decoy_margin=rng.uniform(-5, 4, 1500),
+        )
+    )
+    other = pd.DataFrame(dict(barcode=["X"], peak=[50.0], library_decoy_margin=[1.0]))
+    reads = pd.concat([real, junk, other], ignore_index=True)
+    grid = _decoy_margin_thresholds(reads, library, decoys, peaks=[-np.inf, 50.0])
+    assert len(grid) == 2 * 13
+    row = grid[np.isneginf(grid.min_decoy_margin) & np.isneginf(grid.threshold)].iloc[0]
+    n_decoy = int(np.isin(junk_bc, decoys).sum())
+    assert row.library_matches == 5000 + (1500 - n_decoy)
+    assert row.decoy_matches == n_decoy
+    assert row.false_match_rate == pytest.approx(
+        2 * n_decoy / row.library_matches, rel=1e-12
+    )
+    assert (grid.false_match_rate_upper >= grid.false_match_rate).all()
+    # junk margins are below 4, so margin >= 4 is the lowest cut removing all of it
+    # (higher cuts tie and lose to it); no peak cut is needed
+    selected = _select_decoy_margin(grid, 0.01)
+    assert selected.min_decoy_margin == 4 and np.isneginf(selected.threshold)
+    assert selected.decoy_matches == 0 and selected.library_matches == 5000
+    # nothing qualifies: None, with a warning
+    assert _select_decoy_margin(grid, 1e-6) is None
+    # default peak cuts: -inf and quantiles of the matched reads' peaks
+    auto = _decoy_margin_thresholds(reads, library, decoys)
+    peaks = np.sort(auto.threshold.unique())
+    assert np.isneginf(peaks[0]) and peaks[-1] <= reads.peak.max()
+    with pytest.raises(ValueError, match="No decoys"):
+        _decoy_margin_thresholds(reads, library, [])
+
+
+def test_decoy_margin_thresholds_q_mean():
+    """With Q_mean cutoffs, junk with a low Q_mean at high peak and margin is removed
+    by a Q_mean cut alone, which keeps the low-peak real reads a peak cut would
+    lose."""
+    from scallops.cli.pooled_if_sbs import (
+        _decoy_margin_thresholds,
+        _select_decoy_margin,
+    )
+
+    library = [f"L{i}" for i in range(100)]
+    decoys = [f"D{i}" for i in range(50)]
+    rng = np.random.default_rng(1)
+    real = pd.DataFrame(
+        dict(
+            barcode=rng.choice(library, 5000),
+            peak=rng.uniform(5, 100, 5000),
+            library_decoy_margin=rng.uniform(0, 30, 5000),
+            Q_mean=rng.uniform(25, 60, 5000),
+        )
+    )
+    junk = pd.DataFrame(
+        dict(
+            barcode=rng.choice(library + decoys, 1500),
+            peak=rng.uniform(20, 60, 1500),
+            library_decoy_margin=rng.uniform(0, 30, 1500),
+            Q_mean=rng.uniform(0, 12, 1500),
+        )
+    )
+    reads = pd.concat([real, junk], ignore_index=True)
+    no_q = _decoy_margin_thresholds(reads.drop(columns="Q_mean"), library, decoys)
+    assert np.isneginf(no_q.min_q_mean).all()
+    grid = _decoy_margin_thresholds(reads, library, decoys, q_means=[-np.inf, 15, 20])
+    assert set(grid.min_q_mean) == {-np.inf, 15, 20}
+    selected = _select_decoy_margin(grid, 0.01)
+    # the lowest Q cut removing the junk, with no peak or margin cut
+    assert selected.min_q_mean == 15
+    assert np.isneginf(selected.threshold) and np.isneginf(selected.min_decoy_margin)
+    assert selected.library_matches == 5000 and selected.decoy_matches == 0
+    best_no_q = _select_decoy_margin(no_q, 0.01)
+    assert best_no_q is None or best_no_q.library_matches < 5000
+
+
+def test_thresholds_from_decoys_filter_thresholds():
+    """Fixed filter cuts give one block per cut (-inf first), with NaN quantiles,
+    and a cut that removes low-score junk lets the selection keep more matches."""
+    from scallops.spots import select_threshold_from_decoys, thresholds_from_decoys
+
+    rng = np.random.default_rng(3)
+    bases = np.array(list("ACGT"))
+    library = ["".join(rng.choice(bases, 10)) for _ in range(300)]
+    real = pd.DataFrame(
+        dict(
+            barcode=rng.choice(library, 6000),
+            peak=rng.uniform(5, 100, 6000),
+            Q_mean=rng.uniform(25, 60, 6000),
+        )
+    )
+    junk = pd.DataFrame(
+        dict(
+            barcode=["".join(rng.choice(bases, 10)) for _ in range(6000)],
+            peak=rng.uniform(5, 60, 6000),
+            Q_mean=rng.uniform(0, 12, 6000),
+        )
+    )
+    reads = pd.concat([real, junk], ignore_index=True)
+    grid = thresholds_from_decoys(
+        reads, library, filter_column="Q_mean", filter_thresholds=[10, 20]
+    )
+    cuts = grid.filter_threshold.unique()
+    assert np.isneginf(cuts[0]) and list(cuts[1:]) == [10, 20]
+    assert grid.filter_quantile.isna().all()
+    selected = select_threshold_from_decoys(grid, 0.01, criterion="overall")
+    assert selected.filter_threshold == 20 and np.isneginf(selected.threshold)
+
+
+def test_corrected_q_mean_cuts():
+    """The Q_mean cutoff for decoded reads counts only reads decoding changed and
+    keeps the most estimated true reads within the rate's upper bound."""
+    from scallops.cli.pooled_if_sbs import (
+        _corrected_q_mean_cuts,
+        _select_corrected_q_mean,
+    )
+
+    library = [f"L{i}" for i in range(100)]
+    decoys = [f"D{i}" for i in range(100)]  # scale 1
+    rng = np.random.default_rng(2)
+    real = pd.DataFrame(
+        dict(
+            barcode=rng.choice(library, 2000),
+            barcode_uncorrected="X",
+            Q_mean=rng.uniform(22, 50, 2000),
+        )
+    )
+    junk = pd.DataFrame(
+        dict(
+            barcode=rng.choice(library + decoys, 2000),
+            barcode_uncorrected="X",
+            Q_mean=rng.uniform(0, 18, 2000),
+        )
+    )
+    # exact calls (barcode_uncorrected NaN) are ignored, even at low Q_mean
+    exact = pd.DataFrame(
+        dict(barcode=library * 5, barcode_uncorrected=None, Q_mean=1.0)
+    )
+    reads = pd.concat([real, junk, exact], ignore_index=True)
+    grid = _corrected_q_mean_cuts(reads, library, decoys, q_means=[-np.inf, 10, 20, 30])
+    first = grid.iloc[0]
+    n_junk_decoy = int(junk.barcode.isin(decoys).sum())
+    assert first.library_matches == 2000 + (2000 - n_junk_decoy)
+    assert first.decoy_matches == n_junk_decoy
+    assert _select_corrected_q_mean(grid, 0.05) == 20
+    # nothing qualifies: inf (decoded reads dropped), with a warning
+    tight = _corrected_q_mean_cuts(reads, library, decoys, q_means=[-np.inf, 10])
+    assert np.isposinf(_select_corrected_q_mean(tight, 0.05))
+    # no decoded library reads: no cutoff
+    assert np.isneginf(
+        _select_corrected_q_mean(_corrected_q_mean_cuts(exact, library, decoys), 0.05)
+    )
+
+
+@pytest.mark.parametrize(
+    "method, outcome", [("likelihood", None), ("hamming", "needs")]
+)
+def test_no_likelihood_correction_checked(method, outcome):
+    """--no-likelihood-correction needs likelihood decoding."""
+    from scallops.cli.pooled_if_sbs import _check_decoy_options
+
+    arguments = argparse.Namespace(
+        threshold_peaks="auto",
+        threshold_peaks_method=None,
+        decoder="mixture",
+        false_match_rate_criterion=None,
+        max_false_match_rate=None,
+        decoy_threshold_reads=None,
+        mismatch_method=method,
+        n_mismatches=1,
+        likelihood_decoys=None,
+        hotspot_factor=None,
+        likelihood_estimation_decoys=None,
+        min_decoy_margin=None,
+        min_q_mean=None,
+        max_false_match_rate_corrected=None,
+        no_likelihood_correction=True,
+    )
+    if outcome is None:
+        _check_decoy_options(arguments)
+    else:
+        with pytest.raises(ValueError, match=outcome):
+            _check_decoy_options(arguments)
+
+
+@pytest.mark.parametrize(
+    "q_mean, margin, method, threshold_peaks, outcome",
+    [
+        ("auto", "auto", "likelihood", "auto", None),
+        ("auto", 4.0, "likelihood", "auto", "needs --min-decoy-margin auto"),
+        ("auto", None, "likelihood", "auto", "needs --min-decoy-margin auto"),
+        # the decoy path without likelihood decoding
+        ("auto", None, "hamming", "auto", None),
+        ("auto", None, "hamming", "40", "needs --min-decoy-margin auto"),
+    ],
+)
+def test_min_q_mean_checked(q_mean, margin, method, threshold_peaks, outcome):
+    """--min-q-mean auto needs --min-decoy-margin auto, or --threshold-peaks auto
+    with the decoy method."""
+    from scallops.cli.pooled_if_sbs import _check_decoy_options
+
+    arguments = argparse.Namespace(
+        threshold_peaks=threshold_peaks,
+        threshold_peaks_method=None,
+        decoder="mixture",
+        false_match_rate_criterion=None,
+        max_false_match_rate=None,
+        decoy_threshold_reads=None,
+        mismatch_method=method,
+        n_mismatches=1 if method == "likelihood" else None,
+        likelihood_decoys=None,
+        hotspot_factor=None,
+        likelihood_estimation_decoys=None,
+        min_decoy_margin=margin,
+        min_q_mean=q_mean,
+        max_false_match_rate_corrected=None,
+    )
+    if outcome is None:
+        _check_decoy_options(arguments)
+    else:
+        with pytest.raises(ValueError, match=outcome):
+            _check_decoy_options(arguments)
+
+
+@pytest.mark.parametrize(
+    "decoder, q_mean, margin, method, threshold_peaks, criterion, expected",
+    [
+        # mixture: Q search on by default wherever it applies
+        ("mixture", None, None, None, "auto", None, ("auto", "overall")),
+        ("mixture", None, "auto", "likelihood", "auto", None, ("auto", None)),
+        ("mixture", None, None, "likelihood", "auto", None, (None, None)),
+        ("mixture", None, None, None, "40", None, (None, None)),
+        ("mixture", "none", None, None, "auto", None, (None, None)),
+        ("mixture", None, None, None, "auto", "local", ("auto", "local")),
+        # other decoders keep the old defaults
+        ("se", None, None, None, "auto", None, (None, None)),
+        ("max", None, None, None, "auto", None, (None, None)),
+    ],
+)
+def test_resolve_mixture_defaults(
+    decoder, q_mean, margin, method, threshold_peaks, criterion, expected
+):
+    from scallops.cli.pooled_if_sbs import _resolve_mixture_defaults
+
+    arguments = argparse.Namespace(
+        threshold_peaks=threshold_peaks,
+        threshold_peaks_method=None,
+        decoder=decoder,
+        false_match_rate_criterion=criterion,
+        mismatch_method=method,
+        n_mismatches=1 if method == "likelihood" else None,
+        min_decoy_margin=margin,
+        min_q_mean=q_mean,
+    )
+    _resolve_mixture_defaults(arguments)
+    assert (arguments.min_q_mean, arguments.false_match_rate_criterion) == expected
+
+
+@pytest.mark.parametrize(
+    "margin, likelihood, threshold_peaks, outcome",
+    [
+        ("auto", True, "auto", None),
+        (6.0, True, "auto", None),
+        ("auto", True, "40", None),
+        ("auto", True, "none", None),
+        ("auto", True, "peak > 10", "needs --threshold-peaks"),
+        ("auto", False, "auto", "needs --decoder mixture"),
+        (4.0, False, "auto", "needs --decoder mixture"),
+    ],
+)
+def test_min_decoy_margin_checked(margin, likelihood, threshold_peaks, outcome):
+    """--min-decoy-margin needs likelihood decoding, and auto a peak threshold it
+    can search or fix."""
+    from scallops.cli.pooled_if_sbs import _check_decoy_options
+
+    arguments = argparse.Namespace(
+        threshold_peaks=threshold_peaks,
+        threshold_peaks_method=None,
+        decoder="mixture",
+        false_match_rate_criterion=None,
+        max_false_match_rate=None,
+        decoy_threshold_reads=None,
+        mismatch_method="likelihood" if likelihood else "hamming",
+        n_mismatches=2 if likelihood else 1,
+        likelihood_decoys=None,
+        hotspot_factor=None,
+        likelihood_estimation_decoys=None,
+        min_decoy_margin=margin,
+    )
+    if outcome is None:
+        _check_decoy_options(arguments)
+    else:
+        with pytest.raises(ValueError, match=outcome):
+            _check_decoy_options(arguments)
+
+
+def test_min_decoy_margin_parser():
+    from scallops.cli.pooled_if_sbs_main import _min_decoy_margin
+
+    assert _min_decoy_margin("auto") == "auto"
+    assert _min_decoy_margin(" AUTO ") == "auto"
+    assert _min_decoy_margin("6") == 6.0
+    assert _min_decoy_margin("-1.5") == -1.5
+    for bad in ("inf", "nan", "x"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _min_decoy_margin(bad)
 
 
 def test_decode_mixture_library_mismatches_errors():
@@ -3865,3 +4319,42 @@ def test_fit_auto_guarded_all_collapsed(monkeypatch, caplog):
     assert "all collapsed" in caplog.text
     assert model["fit_peak_quantile"] == 0.2
     assert model["fit_peak_quantile_collapsed"] == [0.9, 0.5]
+
+
+@pytest.mark.parametrize(
+    "decoder, method, ok",
+    [("mixture", None, True), ("mixture", "quality", False), ("max", None, False)],
+)
+def test_reads_pipeline_min_q_mean_needs_decoy_method(decoder, method, ok):
+    """reads_pipeline rejects min_q_mean='auto' when threshold_peaks='auto' is not
+    chosen by the decoy method, since the Q_mean grid would never run."""
+    from scallops.cli.pooled_if_sbs import reads_pipeline
+
+    kwargs = dict(
+        image_key="x",
+        spots_root=None,
+        label_groups=[],
+        barcodes_file="missing.csv",
+        file_separator="/",
+        threshold_peaks="auto",
+        threshold_peaks_crosstalk_correction=None,
+        output_dir="out",
+        save_keys=[],
+        crosstalk_correction_method="none",
+        crosstalk_correction_by_t=False,
+        crosstalk_correction_method_args={},
+        bases=list("GTAC"),
+        label_name="cell",
+        decoder=decoder,
+        threshold_peaks_method=method,
+        min_q_mean="auto",
+    )
+    if ok:
+        # passes validation (and may fail later on the missing inputs)
+        try:
+            reads_pipeline(**kwargs)
+        except Exception as e:
+            assert "min_q_mean" not in str(e)
+    else:
+        with pytest.raises(ValueError, match="min_q_mean='auto' needs"):
+            reads_pipeline(**kwargs)
