@@ -2,20 +2,33 @@
 Release Notes
 *****************
 
+* Unreleased
+    * ``scallops pooled-sbs reads`` has a ``--decoder`` option to choose the base caller:
+      ``max`` (default, as before; ``decode_max``) and ``mixture`` (``decode_mixture``).
+      ``--encoding`` gives the channels each base fires, one bit per channel, so the
+      command can decode 2-color data (``--encoding A=11 C=10 T=01 G=00``) and data with
+      a base that fires no channel, such as 3-color NIS-seq
+      (``--encoding A=100 T=010 C=001 G=000``). Bases that fire several channels need
+      ``--decoder mixture``.
+
+
 * v1.0.4, December 17, 2026
     * ``scallops pooled-sbs spot-detect`` with several ``--sigma-log`` values reports each
       spot once. Peaks are still found at each sigma, but peaks at different sigmas within 1
       pixel of each other are merged, keeping the one with the largest ``peak`` value.
     * ``scallops registration elastix`` can align on several channels at once:
       ``--moving-channel`` and ``--fixed-channel`` accept more than one index, combined with
-      ``--combine-channels median`` (default) or ``mean``. The mean can be weighted
+      ``--combine-channels median`` (default, as before) or ``mean``. The mean can be weighted
       (``--channel-weights``) and each channel can be scaled to a common range first
-      (``--equalize-channels``).
+      (``--equalize-channels``). The same options are available in ``itk_align_to_reference_time``
+      (``channel_combine``, ``channel_weights``, ``equalize_channels``). With in situ sequencing
+      cycles that have no DAPI, aligning on the four base channels is a way to register the cycles
+      without a nuclear channel.
     * The ``granularity`` and ``neighbors`` features are now measured on the whole image instead
-      of on each batch of objects, so their values change.
-    * The ``intensity``, ``intensitydistribution``, ``intensitydistributionzernike``,
-      ``sizeshape``, ``colocalization`` and ``haralick`` features use cp-measure's numba
-      backends, making them 1.4x to 70x faster per block depending on the feature.
+      of on each batch of objects, so its values change.
+    * The features (``intensity``, ``intensitydistribution``,
+      ``intensitydistributionzernike``, ``sizeshape``, ``colocalization``, ``haralick``) use cp-measure's
+      numba backends, 1.4x to 70x faster per block depending on the feature.
     * The ``intensitydistribution`` feature pads each batch of objects by 1 pixel, as
       ``intensity`` does, so its values can change slightly for objects whose bounding box reaches
       the edge of their batch's crop.

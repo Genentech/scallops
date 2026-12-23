@@ -1,10 +1,12 @@
 import glob
+import json
 import os
 import shutil
 import subprocess
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from scallops import Experiment
@@ -421,6 +423,323 @@ def test_reads_nuclei_labels(tmp_path):
             out1.sort_values(keys).reset_index(drop=True),
             out3.sort_values(keys).reset_index(drop=True),
         )
+
+    reads_max = pd.read_parquet(os.path.join(reads1, "reads"))
+    for decoder in ["mixture", "polar", "se"]:
+        reads_decoder = str(tmp_path / f"reads-{decoder}")
+        subprocess.check_call(
+            [
+                "scallops",
+                "pooled-sbs",
+                "reads",
+                "--spots",
+                spot_detect_zarr,
+                "--labels",
+                segment_zarr_path,
+                "--barcodes",
+                str(data_path.joinpath("experimentC", "barcodes.csv")),
+                "--label-name",
+                "nuclei",
+                "--output",
+                reads_decoder,
+                "--threshold-peaks",
+                "0.5",
+                "--decoder",
+                decoder,
+                "--dask-cluster",
+                '{"n_workers":1, "threads_per_worker":1}',
+            ]
+        )
+        out = pd.read_parquet(os.path.join(reads_decoder, "reads"))
+        assert len(out) == len(reads_max)
+        assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
+        assert out["barcode_match"].any()
+        if decoder == "mixture":
+            part = sorted(
+                glob.glob(os.path.join(reads_decoder, "reads", "**", "*.parquet"))
+                + glob.glob(os.path.join(reads_decoder, "reads", "*.parquet"))
+            )
+            part = [f for f in part if os.path.isfile(f)]
+            meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+            # the settings the fit used ("auto" and "search" resolved)
+            used = meta["mixture_fit_used"]
+            assert isinstance(used["fit_peak_quantile"], float)
+            assert "phasing_multiplier" in used
+
+    # drop the C channel and call C as the base that fires no channel
+    spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
+    channel_index = spot_detection_args.index("--channel")
+    spot_detection_dark_args = (
+        spot_detection_args[: channel_index + 1]
+        + ["1", "2", "3"]  # G, T, A
+        + spot_detection_args[channel_index + 5 :]
+    )
+    spot_detection_dark_args[
+        spot_detection_dark_args.index("--output=" + spot_detect_zarr)
+    ] = "--output=" + spot_detect_dark_zarr
+    subprocess.check_call(spot_detection_dark_args)
+    for decoder in ["max", "mixture", "polar", "se"]:
+        reads_decoder = str(tmp_path / f"reads-dark-{decoder}")
+        subprocess.check_call(
+            [
+                "scallops",
+                "pooled-sbs",
+                "reads",
+                "--spots",
+                spot_detect_dark_zarr,
+                "--labels",
+                segment_zarr_path,
+                "--barcodes",
+                str(data_path.joinpath("experimentC", "barcodes.csv")),
+                "--label-name",
+                "nuclei",
+                "--output",
+                reads_decoder,
+                "--threshold-peaks",
+                "0.5",
+                "--bases",
+                "GTA",
+                "--encoding",
+                "G=100",
+                "T=010",
+                "A=001",
+                "C=000",
+                "--decoder",
+                decoder,
+                "--dask-cluster",
+                '{"n_workers":1, "threads_per_worker":1}',
+            ]
+        )
+        out = pd.read_parquet(os.path.join(reads_decoder, "reads"))
+        assert out["barcode"].str.contains("C").any()
+        assert out["barcode_match"].any()
+
+    # decoy-based peak threshold: every 2-base sequence is a barcode here, so there
+    # are no decoys and reads are not filtered by peak
+    reads_decoy = str(tmp_path / "reads-decoy")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_decoy,
+            "--threshold-peaks",
+            "auto",
+            "--threshold-peaks-method",
+            "decoy",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    assert len(pd.read_parquet(os.path.join(reads_decoy, "labels"))) > 0
+
+    reads_max = pd.read_parquet(os.path.join(reads1, "reads"))
+    for decoder in ["mixture", "polar", "se"]:
+        reads_decoder = str(tmp_path / f"reads-{decoder}")
+        subprocess.check_call(
+            [
+                "scallops",
+                "pooled-sbs",
+                "reads",
+                "--spots",
+                spot_detect_zarr,
+                "--labels",
+                segment_zarr_path,
+                "--barcodes",
+                str(data_path.joinpath("experimentC", "barcodes.csv")),
+                "--label-name",
+                "nuclei",
+                "--output",
+                reads_decoder,
+                "--threshold-peaks",
+                "0.5",
+                "--decoder",
+                decoder,
+                "--dask-cluster",
+                '{"n_workers":1, "threads_per_worker":1}',
+            ]
+        )
+        out = pd.read_parquet(os.path.join(reads_decoder, "reads"))
+        assert len(out) == len(reads_max)
+        assert {"barcode", "Q_mean", "barcode_match"}.issubset(out.columns)
+        assert out["barcode_match"].any()
+        if decoder == "mixture":
+            part = sorted(
+                glob.glob(os.path.join(reads_decoder, "reads", "**", "*.parquet"))
+                + glob.glob(os.path.join(reads_decoder, "reads", "*.parquet"))
+            )
+            part = [f for f in part if os.path.isfile(f)]
+            meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+            # the settings the fit used ("auto" and "search" resolved)
+            used = meta["mixture_fit_used"]
+            assert isinstance(used["fit_peak_quantile"], float)
+            assert "phasing_multiplier" in used
+
+    # likelihood decoding with a decoy threshold records the false match rates of
+    # the decoded reads and of all library matches kept, not only exact matches
+    reads_likelihood = str(tmp_path / "reads-likelihood")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            str(data_path.joinpath("experimentC", "barcodes.csv")),
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_likelihood,
+            "--threshold-peaks",
+            "auto",
+            "--threshold-peaks-method",
+            "decoy",
+            "--decoder",
+            "mixture",
+            "--mismatches",
+            "1",
+            "--mismatch-method",
+            "likelihood",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    part = sorted(
+        glob.glob(os.path.join(reads_likelihood, "reads", "**", "*.parquet"))
+        + glob.glob(os.path.join(reads_likelihood, "reads", "*.parquet"))
+    )
+    part = [f for f in part if os.path.isfile(f)]
+    meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+    assert meta["mismatch_method"] == "likelihood"
+    assert meta["library_decoys"] == "_default_decoys(library, 1, 0)"
+    assert meta["hotspot_factor"] == 10
+    assert meta["n_exact"] >= 0
+    assert meta["n_corrected"] >= 0 and meta["n_corrected_decoy"] >= 0
+    if meta["n_corrected"]:
+        assert 0 <= meta["false_match_rate_corrected"] <= 1
+    if "false_match_rate_kept" in meta:
+        assert 0 <= meta["false_match_rate_kept"] <= 1
+
+    # the peak and decoy margin cutoffs chosen together on held-out decoys.  The
+    # reads here are 2 bases (spot detection's --cycles 1 4 are 0-based indices, so
+    # library bases 2 and 5), and the library uses all 16
+    # pairs, leaving no room for decoys; so drop the barcodes with 4 of the pairs
+    # from the library and hold those 4 out as the estimation decoys.
+    held_out = ["AT", "CT", "TA", "TC"]
+    barcodes = pd.read_csv(data_path.joinpath("experimentC", "barcodes.csv"))
+    pairs = barcodes["barcode"].str[1] + barcodes["barcode"].str[4]
+    margin_library = str(tmp_path / "margin-library.csv")
+    barcodes[~pairs.isin(held_out)].to_csv(margin_library, index=False)
+    estimation_decoys = str(tmp_path / "estimation-decoys.csv")
+    pd.DataFrame({"barcode": held_out}).to_csv(estimation_decoys, index=False)
+    reads_margin = str(tmp_path / "reads-margin")
+    subprocess.check_call(
+        [
+            "scallops",
+            "pooled-sbs",
+            "reads",
+            "--spots",
+            spot_detect_zarr,
+            "--labels",
+            segment_zarr_path,
+            "--barcodes",
+            margin_library,
+            "--label-name",
+            "nuclei",
+            "--output",
+            reads_margin,
+            "--decoder",
+            "mixture",
+            "--mismatches",
+            "1",
+            "--mismatch-method",
+            "likelihood",
+            "--likelihood-estimation-decoys",
+            estimation_decoys,
+            "--min-decoy-margin",
+            "auto",
+            "--dask-cluster",
+            '{"n_workers":1, "threads_per_worker":1}',
+        ]
+    )
+    part = sorted(
+        glob.glob(os.path.join(reads_margin, "reads", "**", "*.parquet"))
+        + glob.glob(os.path.join(reads_margin, "reads", "*.parquet"))
+    )
+    part = [f for f in part if os.path.isfile(f)]
+    meta = json.loads(pq.read_schema(part[0]).metadata[b"scallops"])
+    assert meta["threshold_peaks_method"] == "decoy_margin"
+    assert meta["library_estimation_decoys"] == estimation_decoys
+    assert meta["max_false_match_rate"] == 0.01
+    assert "min_decoy_margin" in meta
+    grids = glob.glob(
+        os.path.join(reads_margin, "spots", "*-peak-margin-labels.parquet")
+    )
+    assert len(grids) == 1
+    grid = pd.read_parquet(grids[0])
+    assert grid["selected"].sum() <= 1
+    reads_margin_df = pd.read_parquet(part[0])
+    assert "library_decoy_margin" in reads_margin_df.columns
+
+    # drop the C channel and call C as the base that fires no channel
+    spot_detect_dark_zarr = str(tmp_path / "spot_detect_dark.zarr")
+    channel_index = spot_detection_args.index("--channel")
+    spot_detection_dark_args = (
+        spot_detection_args[: channel_index + 1]
+        + ["1", "2", "3"]  # G, T, A
+        + spot_detection_args[channel_index + 5 :]
+    )
+    spot_detection_dark_args[
+        spot_detection_dark_args.index("--output=" + spot_detect_zarr)
+    ] = "--output=" + spot_detect_dark_zarr
+    subprocess.check_call(spot_detection_dark_args)
+    for decoder in ["max", "mixture", "polar", "se"]:
+        reads_decoder = str(tmp_path / f"reads-dark-{decoder}")
+        subprocess.check_call(
+            [
+                "scallops",
+                "pooled-sbs",
+                "reads",
+                "--spots",
+                spot_detect_dark_zarr,
+                "--labels",
+                segment_zarr_path,
+                "--barcodes",
+                str(data_path.joinpath("experimentC", "barcodes.csv")),
+                "--label-name",
+                "nuclei",
+                "--output",
+                reads_decoder,
+                "--threshold-peaks",
+                "0.5",
+                "--bases",
+                "GTA",
+                "--encoding",
+                "G=100",
+                "T=010",
+                "A=001",
+                "C=000",
+                "--decoder",
+                decoder,
+                "--dask-cluster",
+                '{"n_workers":1, "threads_per_worker":1}',
+            ]
+        )
+        out = pd.read_parquet(os.path.join(reads_decoder, "reads"))
+        assert out["barcode"].str.contains("C").any()
+        assert out["barcode_match"].any()
 
 
 @pytest.mark.cli_e2e
